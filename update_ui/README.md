@@ -37,8 +37,8 @@ elif decision == "later":
   可能很久（下载大包 + 用户离开）。固定业务超时会把「用户还在操作」误判成「UI 线程
   没响应」，让调用方提前退出、对话框成孤儿——用户随后点【立即更新】将无人接收
   （2026-11-05 reme-helper 实测：17.5MB 下载超过 20s 触发误报）。下载请求本身的错误由
-  `update_helper` 的 HTTP 超时负责；UI 封送若要保留超时，只应用于探测 UI 线程卡死，
-  且必须大于最慢的合法下载耗时，或干脆不设。
+  `update_helper` 的 HTTP 超时负责；UI 封送若要保留超时，必须能区分「用户仍在操作」
+  与「UI 线程卡死」（例如心跳），否则宁可不要超时——固定阈值必然误判其一。
 - `download(progress)` 在后台线程执行；`progress(done, total)` 由 `update_helper
   .download_and_prepare(progress=...)` 提供（total 可能为 0）。
 - `screenshot_dir=` 只给本地视觉验收（自动截「下载中」「已完成」两态并自动关窗），

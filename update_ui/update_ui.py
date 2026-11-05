@@ -211,8 +211,8 @@ def run_download_dialog(download, *, lang="zh", app_name="", parent=None, log=pr
     成「UI 线程没响应」，让调用方提前退出、对话框成孤儿——用户随后点【立即更新】
     将无人接收（2026-11-05 reme-helper 实测：17.5MB 下载超过 20s 触发误报）。下载
     请求本身的错误由 ``update_helper`` 的 HTTP 超时负责，那一层才是「请求没响应」
-    的正确判据；调用方的 UI 封送若要保留超时，只应服务于「UI 线程卡死」探测，
-    且必须大于最慢的合法下载耗时，或干脆不设。
+    的正确判据；调用方的 UI 封送若要保留超时，必须能区分「用户仍在操作」与
+    「UI 线程卡死」（例如心跳），否则宁可不要超时——固定阈值必然误判其一。
     """
     table = STRINGS.get(lang) or STRINGS["zh"]
     shots = Path(screenshot_dir) if screenshot_dir else None
