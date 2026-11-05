@@ -271,8 +271,9 @@ def update_ui_checks() -> None:
     # 签名没有 timeout 参数、docstring 明确警告不要加固定超时。
     import inspect
     params = inspect.signature(uu.run_download_dialog).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     check("run_download_dialog exposes no timeout parameter (modal, user-paced)",
-          "timeout" not in params and "kwargs" not in params, ", ".join(sorted(params)))
+          "timeout" not in params and not has_var_kw, ", ".join(sorted(params)))
     doc = uu.run_download_dialog.__doc__ or ""
     check("docstring warns against a fixed business timeout",
           "固定超时" in doc, doc[:80])
