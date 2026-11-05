@@ -33,6 +33,12 @@ elif decision == "later":
 
 - **必须在拥有 Tk 的线程调用**（工具用 `ui_post` / UI 队列封送）；内部自己 `mainloop()`，
   关闭后返回。
+- **调用方不要给这个模态对话框加固定超时**：它的返回时机由用户决定（点按钮或关窗），
+  可能很久（下载大包 + 用户离开）。固定业务超时会把「用户还在操作」误判成「UI 线程
+  没响应」，让调用方提前退出、对话框成孤儿——用户随后点【立即更新】将无人接收
+  （2026-11-05 reme-helper 实测：17.5MB 下载超过 20s 触发误报）。下载请求本身的错误由
+  `update_helper` 的 HTTP 超时负责；UI 封送若要保留超时，只应用于探测 UI 线程卡死，
+  且必须大于最慢的合法下载耗时，或干脆不设。
 - `download(progress)` 在后台线程执行；`progress(done, total)` 由 `update_helper
   .download_and_prepare(progress=...)` 提供（total 可能为 0）。
 - `screenshot_dir=` 只给本地视觉验收（自动截「下载中」「已完成」两态并自动关窗），

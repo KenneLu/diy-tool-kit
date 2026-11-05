@@ -205,6 +205,14 @@ def run_download_dialog(download, *, lang="zh", app_name="", parent=None, log=pr
     download(progress) 在后台线程执行；progress(done, total) 由本模块转成进度条。
     ``icon=``：标题栏图标（各工具自己的 .ico/.png；缺省保留 Tk 默认图标）。
     必须在 Tk 线程调用（内部自己 ``mainloop()``，对话框关闭后返回）。
+
+    **调用方不应给本函数加固定超时**：它是模态的，返回时机由用户决定（点按钮或
+    关窗），可能很久（下载大包 + 用户离开）。固定业务超时会把「用户还在操作」误判
+    成「UI 线程没响应」，让调用方提前退出、对话框成孤儿——用户随后点【立即更新】
+    将无人接收（2026-11-05 reme-helper 实测：17.5MB 下载超过 20s 触发误报）。下载
+    请求本身的错误由 ``update_helper`` 的 HTTP 超时负责，那一层才是「请求没响应」
+    的正确判据；调用方的 UI 封送若要保留超时，只应服务于「UI 线程卡死」探测，
+    且必须大于最慢的合法下载耗时，或干脆不设。
     """
     table = STRINGS.get(lang) or STRINGS["zh"]
     shots = Path(screenshot_dir) if screenshot_dir else None

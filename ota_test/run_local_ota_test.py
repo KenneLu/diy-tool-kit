@@ -265,6 +265,17 @@ def update_ui_checks() -> None:
     check("hint states the exit requirement",
           "退出" in uu.STRINGS["zh"]["hint"] and "quit" in uu.STRINGS["en"]["hint"].lower(),
           uu.STRINGS["en"]["hint"][:60])
+    # 模态对话框的返回时机由用户决定（点按钮或关窗），调用方不应加固定业务超时。
+    # 2026-11-05 reme-helper 实测：17.5MB 下载超过 20s 触发「UI 线程没响应」误报 →
+    # 调用方提前退出 → 对话框成孤儿 → 用户点【立即更新】无人接收。这里钉住两件事：
+    # 签名没有 timeout 参数、docstring 明确警告不要加固定超时。
+    import inspect
+    params = inspect.signature(uu.run_download_dialog).parameters
+    check("run_download_dialog exposes no timeout parameter (modal, user-paced)",
+          "timeout" not in params, sorted(params))
+    doc = uu.run_download_dialog.__doc__ or ""
+    check("docstring warns against a fixed business timeout",
+          "固定超时" in doc, doc[:80])
 
 
 def ui_demo(app_id: str) -> None:
