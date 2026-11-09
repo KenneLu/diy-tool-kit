@@ -133,6 +133,65 @@ def is_managed_staging(path):
         return False
 
 
+# ---- 门禁：跑测试前后扫 `%TEMP%\<APP_ID>*`，本次新增 = 0 ----
+
+def _gate_baseline_path():
+    """门禁基线文件：放工具仓 ``build/``（dev 态=仓库根，不落在 %TEMP% 里被自己扫到）。"""
+    try:
+        from template.paths import RUN_DIR
+    except ImportError:  # pragma: no cover - kit 独立使用
+        RUN_DIR = Path.cwd()
+    return Path(RUN_DIR) / "build" / "temp-baseline.txt"
+
+
+def gate_entries():
+    """扫 `%TEMP%\\<APP_ID>*`——**不只扫 `%TEMP%\\<APP_ID>\\`**。
+
+    旧形态的残留是**根级**的 `%TEMP%\\<APP_ID>-<随机>`（目录或文件），只扫子目录会漏掉。
+    排除：`%TEMP%\\<APP_ID>` **目录本身**（本工具临时根，不是泄漏）；
+    **update 暂存**（按标记文件识别，名字前缀兜底）。
+    子目录内的条目加 `<APP_ID>/` 前缀，避免与根级旧形态同名混淆。
+    """
+    temp = Path(tempfile.gettempdir())
+    prefix = APP_ID
+    out = set()
+    root = temp / prefix
+
+    def _managed(path, name):
+        return is_managed_staging(path) or is_update_staging(name)
+
+    try:
+        if root.is_dir():
+            for p in root.iterdir():
+                if _managed(p, p.name):
+                    continue
+                out.add("%s/%s" % (prefix, p.name))
+        for p in temp.iterdir():
+            if p.name != prefix and p.name.startswith(prefix) and not _managed(p, p.name):
+                out.add(p.name)
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def gate_save(path=None):
+    """保存门禁基线（跑测试前调用）。"""
+    path = Path(path) if path is not None else _gate_baseline_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = gate_entries()
+    path.write_text("\n".join(entries), encoding="utf-8")
+    return len(entries)
+
+
+def gate_check(path=None):
+    """与基线比对；返回 ``(ok, new_entries)``——ok=True 即无新增（无泄漏）。"""
+    path = Path(path) if path is not None else _gate_baseline_path()
+    before = set(path.read_text(encoding="utf-8").splitlines()) if path.exists() else set()
+    after = gate_entries()
+    new = sorted(set(after) - before)
+    return (not new), new
+
+
 def scratch_dir(scene="scratch"):
     """建一个临时目录：``%TEMP%\\<APP_ID>\\<scene>-<时间戳>-<6位随机>\\``。
 
