@@ -199,9 +199,10 @@ atexit.register(_atexit_sweep)
 
 # ---- 崩溃日志：一件一文件，保留最近 10 份（对齐 Windows WER） ----
 
-def crash_log_dir():
-    """崩溃日志目录：``<LOG_DIR>\\crash\\``。"""
-    path = LOG_DIR / "crash"
+def crash_log_dir(base=None):
+    """崩溃日志目录：``<base>\\crash\\``（base 默认 LOG_DIR）。"""
+    root = Path(base) if base is not None else LOG_DIR
+    path = root / "crash"
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -209,12 +210,17 @@ def crash_log_dir():
     return path
 
 
-def write_crash_log(scene, text):
-    """写一条崩溃日志：``<LOG_DIR>\\crash\\<scene>-<时间戳>-<随机>.log``；返回路径或 None。
+def write_crash_log(scene, text, directory=None):
+    """写一条崩溃日志：``<directory>\\<scene>-<时间戳>-<随机>.log``；返回路径或 None。
 
+    ``directory`` 默认 ``crash_log_dir()``；显式传入时（如测试要隔离落点）用它。
     一件一文件（不追加进主日志），写完按保留最近 10 份轮转。
     """
-    directory = crash_log_dir()
+    directory = crash_log_dir() if directory is None else Path(directory)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
     if not directory.is_dir():
         return None
     name = "%s-%s-%s.log" % (scene, time.strftime(_TS_FORMAT), _rand6())
