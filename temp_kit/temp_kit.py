@@ -94,6 +94,15 @@ def temp_root():
     return Path(tempfile.gettempdir()) / APP_ID
 
 
+def is_update_staging(name):
+    """是否为 update 暂存（``<APP_ID>-update*``）。
+
+    暂存归 ``update_helper.sweep_stale_update_dirs`` 管（单例、可能跨很长时间），
+    **不参与**普通临时目录的保留计数，**门禁也不该把它当泄漏**。
+    """
+    return name.startswith(APP_ID + "-update")
+
+
 def scratch_dir(scene="scratch"):
     """建一个临时目录：``%TEMP%\\<APP_ID>\\<scene>-<时间戳>-<6位随机>\\``。
 
