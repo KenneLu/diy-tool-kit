@@ -92,8 +92,23 @@ def _emit(log, message):
     print(message, flush=True)
 
 
+def _scratch_env_name():
+    """CI 隔离开关的环境变量名：``<APP_ID 大写、`-`→`_`_SCRATCH_DIR``。
+
+    例：`DSH_HELPER_SCRATCH_DIR` / `OPENCODEX_HELPER_SCRATCH_DIR` /
+    `LOCAL_SPEAK2TEXT_SCRATCH_DIR`。设为某目录时，临时根 = ``<该目录>\\<APP_ID>\\``。
+    """
+    return APP_ID.upper().replace("-", "_") + "_SCRATCH_DIR"
+
+
 def temp_root():
-    """本工具的临时根：``%TEMP%\\<APP_ID>\\``。"""
+    """本工具的临时根：``%TEMP%\\<APP_ID>\\``；``<APP_ID 大写>_SCRATCH_DIR`` 可覆盖父目录。
+
+    覆盖后临时根 = ``<该目录>\\<APP_ID>\\``（**工具名仍是目录名**，归属清晰不变）。
+    """
+    base = os.environ.get(_scratch_env_name())
+    if base:
+        return Path(base) / APP_ID
     return Path(tempfile.gettempdir()) / APP_ID
 
 
