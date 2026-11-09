@@ -154,22 +154,25 @@ def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
 
     只处理**符合标准命名**的目录（``<场景>-<时间戳>-<随机>``）；不符合的
     （如 ``<APP_ID>-update-*`` 更新暂存）原样跳过，交给 update_helper 自己的清扫。
-    每次清理都打印证据（删了什么、为什么删）。
+    **保留计数只数符合标准命名的条目**；删除失败要留证据行（不能静默）。
     """
     root = temp_root()
     if not root.is_dir():
         return 0
     try:
-        entries = sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        all_entries = sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return 0
+    entries = []
+    for entry in all_entries:
+        try:
+            if entry.is_dir() and _ENTRY_RE.match(entry.name):
+                entries.append(entry)
+        except OSError:
+            continue
     removed = 0
     now = time.time()
     for index, entry in enumerate(entries):
-        if not entry.is_dir():
-            continue
-        if not _ENTRY_RE.match(entry.name):
-            continue
         try:
             age = now - entry.stat().st_mtime
         except OSError:
@@ -186,6 +189,8 @@ def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
             _LIVE.pop(str(entry), None)
             removed += 1
             _emit(log, "[temp_kit] swept %s (%s)" % (entry.name, reason))
+        else:
+            _emit(log, "[temp_kit] sweep FAILED (still there): %s (%s)" % (entry.name, reason))
     return removed
 
 

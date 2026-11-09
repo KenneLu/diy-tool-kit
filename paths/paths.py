@@ -48,7 +48,7 @@ CONFIG_PATH = (Path(_CONFIG_OVERRIDE).expanduser() if _CONFIG_OVERRIDE
                else USER_DATA_DIR / "config.json")
 LEGACY_CONFIG_PATH = APP_DIR / "config.json"   # 旧位置（exe 旁），仅播种时读一次
 
-LOG_DIR = USER_DATA_DIR / "log"
+LOG_DIR = USER_DATA_DIR / "logs"
 UPDATE_DIR = USER_DATA_DIR / "update"
 UPDATE_PENDING = RUN_DIR / "update.pending.json"
 LOG_PATH = LOG_DIR / (APP_ID + ".log")
