@@ -93,7 +93,10 @@ def migrate_log_dir(log=None):
     for entry in entries:
         dst = new / entry.name
         if dst.exists():
-            continue
+            # 目标已有同名文件（新写的日志）：旧文件改名搬过去——**不丢历史、也不覆盖新日志**。
+            dst = new / ("%s.pre-logs%s" % (entry.stem, entry.suffix))
+            if dst.exists():
+                continue
         try:
             shutil.move(str(entry), str(dst))
             moved += 1
