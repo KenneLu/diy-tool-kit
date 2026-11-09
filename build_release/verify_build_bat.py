@@ -19,12 +19,15 @@ for /f 的执行环境），把两行抠出来单独跑通，不能证明它在*
 模板不派发本文件（`build_release/` 为模板专属目录）；工具侧只要 `build.bat`。
 用法：`python my-diy-tool-template/build_release/verify_build_bat.py`（退出码 0 = 全过）。
 """
-import shutil
 import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
+
+# 模板根（本文件在 build_release/ 下）——temp_kit 在模板根，需显式加入 import 面。
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from temp_kit import rmtree_cleanup, scratch_dir  # noqa: E402
 
 try:  # Windows 控制台默认 GBK，中文判定标签会变乱码
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -38,26 +41,14 @@ APP_UC = "E2ETOOL"
 # VERSION 行刻意带行尾中文注释：这是被记录过的真实故障输入
 VERSION_LINE = 'VERSION = "1.4.0"  # 发版时才改'
 
-_GOOD = (b"for /f \"tokens=2 delims==\" %%a in ('findstr /b /c:\"VERSION = \" "
+# 模板 build.bat 用**全路径** findstr（避免 PATH 被改时解析行为漂移）；本常量必须与
+# 模板逐字一致，否则 _instantiate 的「反向替换」会把模板改坏（本 harness 的自检）。
+_FINDSTR = b"%SystemRoot%\\System32\\findstr.exe"
+_GOOD = (b"for /f \"tokens=2 delims==\" %%a in ('" + _FINDSTR + b" /b /c:\"VERSION = \" "
          b"src" + b"\\" + b"main.py') do set VERSION=%%a\r\n"
          b"if defined VERSION for /f \"tokens=1\" %%a in (\"%VERSION:\"=%\") do set VERSION=%%a\r\n")
-_BAD = (b"for /f \"tokens=2,* delims==\" %%a in ('findstr /b /c:\"VERSION = \" "
+_BAD = (b"for /f \"tokens=2,* delims==\" %%a in ('" + _FINDSTR + b" /b /c:\"VERSION = \" "
         b"src" + b"\\" + b"main.py') do set VERSION=%%a\r\n")
-
-def _rmtree_strict(path, tries: int = 10, delay: float = 0.2) -> bool:
-    """mkdtemp-owned-prefix：删完回读确认。返回 True = 确已消失；False = 还在（调用方计入失败）。
-
-    与 `sync_check._rmtree_strict` 同一规则、同一形态——模板仓自己的脚本也要
-    守自己立的判据。
-    """
-    p = Path(path)
-    for _ in range(max(1, tries)):
-        shutil.rmtree(p, ignore_errors=True)
-        if not p.exists():
-            return True
-        time.sleep(delay)
-    print("[FAIL] temp dir not removed (leak): %s" % p)
-    return False
 
 def _instantiate(dst: Path, old_parse: bool) -> None:
     """按文档填占位符（工具侧真实用法）。old_parse=True 造反向样本。"""
@@ -114,7 +105,7 @@ def main() -> int:
     if not TPL_BAT.exists():
         print("[FAIL] 找不到 %s" % TPL_BAT)
         return 1
-    base = Path(tempfile.mkdtemp(prefix="verify_build_bat_"))
+    base = scratch_dir("verify-build-bat")
     failed = 0
     # 0) 字节卫生：模板 bat 是**派发源**——自己带一个 TAB，四个工具就各带一个
     #    （判据同 bat-byte-hygiene：CRLF / 无 0x09 / 纯 ASCII；bat-byte-hygiene 只扫工具仓，模板不在其扫描面内）
@@ -150,7 +141,7 @@ def main() -> int:
     finally:
         # mkdtemp-owned-prefix：删完**回读确认**；删不掉就计入 failed（旧写法 `ignore_errors=True`
         # 会把"删不掉"变成"看起来删掉了"，每跑一次泄漏一个 %TEMP% 目录）。
-        if not _rmtree_strict(base):
+        if not rmtree_cleanup(base):
             failed += 1
     print("[verify_build_bat] " + ("ALL PASS" if not failed else "%d FAILED" % failed))
     return 1 if failed else 0

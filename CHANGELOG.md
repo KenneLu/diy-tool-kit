@@ -2,6 +2,18 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## 2026-11-09 (temp_kit 1.0.0：软件临时目录标准件)
+
+- 新增 `temp_kit`：软件临时目录与崩溃日志的标准件（每工具独立、系统临时目录子目录）。
+  - 临时目录 `%TEMP%\<APP_ID>\<场景>-<时间戳>-<6位随机>\`，工具名即目录名（归属清晰）；
+  - 四层清理：退出删 + 退出钩子 + 保留 N=3 + 年龄上限 24h；
+  - 崩溃日志 `<LOG_DIR>\crash\<场景>-<时间戳>-<随机>.log`，一件一文件，保留最近 10 份
+    （对齐 Windows WER）；**不放临时目录**（会被清理，证据会丢）；
+  - update 暂存不参与普通计数（交给 `update_helper.sweep_stale_update_dirs`）。
+- 模板自身迁移：`ota_test/run_local_ota_test.py`、`build_release/verify_build_bat.py` 改用 `temp_kit`。
+- `verify_build_bat.py` 同步过期的 `_GOOD`/`_BAD` 常量（模板 build.bat 用全路径 findstr）。
+- 《公共规范》4.1/4.2/4.3 写入日志与临时目录规范。
+
 ## 2026-10-26 (update_ui 1.1.0：检查更新统一消息流程)
 
 - 新增 `update_ui.run_check_flow(check, notify, version, lang=…, delay=1.0, on_result=…)`：

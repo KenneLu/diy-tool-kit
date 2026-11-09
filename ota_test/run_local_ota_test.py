@@ -26,9 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import sys
-import tempfile
 import time
 import types
 import zipfile
@@ -44,6 +42,7 @@ if not (TOOL_SRC / "template" / "update_helper").is_dir():
     sys.exit(2)
 sys.path.insert(0, str(TOOL_SRC))
 
+from template import temp_kit  # noqa: E402
 from template.update_helper import update_helper as uh  # noqa: E402
 
 FAILS: list[str] = []
@@ -317,13 +316,13 @@ def main(argv: list[str]) -> int:
     # 完整替换链的替身 exe 固定用 probe.vbs：真实 exe 名若恰好有常驻进程（用户机器上很
     # 常见），bat 的"等旧进程退出"会等满预算，测试会变成假红/慢红。
     probe_exe = "probe.vbs"
-    root = Path(tempfile.mkdtemp(prefix="ota-local-test-"))
+    root = temp_kit.scratch_dir("ota-local-test")
     try:
         resolver_cases(root / "resolver")
         full_chain_case(root / "chain", app_id, probe_exe)
         missing_exe_chain_case(root / "negative")
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        temp_kit.rmtree_cleanup(root)
     update_ui_checks()
     if ui_demo_requested:
         ui_demo(app_id)
