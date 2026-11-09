@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -65,6 +66,8 @@ _TS_FORMAT = "%Y%m%d-%H%M%S"
 
 # 登记表：本进程建的目录（供退出钩子兜底；进程消失即失效，硬崩溃靠下次启动 sweep）
 _LIVE = {}
+# 退出兜底清理过的根（崩溃证据）。测试可断言它为空——非空即"有测试中途崩溃过"。
+SWEPT = []
 
 
 def _rand6():
@@ -95,12 +98,39 @@ def temp_root():
 
 
 def is_update_staging(name):
-    """是否为 update 暂存（``<APP_ID>-update*``）。
+    """是否为 update 暂存（``<APP_ID>-update*``）——**名字前缀兜底判据**。
 
     暂存归 ``update_helper.sweep_stale_update_dirs`` 管（单例、可能跨很长时间），
     **不参与**普通临时目录的保留计数，**门禁也不该把它当泄漏**。
+
+    ⚠️ 名字前缀**会被仿冒**（任何泄漏都能叫 ``<APP_ID>-update-xxx``），所以**新建**的
+    暂存应打**标记文件**（``mark_staging`` / ``is_managed_staging``），门禁**两条都认**。
     """
     return name.startswith(APP_ID + "-update")
+
+
+# update 暂存的标记文件名（写在暂存目录内；门禁/sweep 据此识别，不靠名字）
+STAGING_MARKER = ".temp-kit-staging"
+
+
+def mark_staging(path):
+    """给 update 暂存目录打标记（门禁/sweep 据此识别）。
+
+    由 ``update_helper.download_and_prepare`` 在暂存目录上调用一次。
+    """
+    try:
+        Path(path, STAGING_MARKER).write_text(
+            "temp_kit update staging (managed by update_helper)\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def is_managed_staging(path):
+    """``path`` 是否是打了标记的 update 暂存目录（按**标记文件**识别）。"""
+    try:
+        return Path(path, STAGING_MARKER).is_file()
+    except OSError:
+        return False
 
 
 def scratch_dir(scene="scratch"):
@@ -139,13 +169,33 @@ def _drop_log_handlers():
         pass
 
 
+def clear_readonly(path):
+    """递归清掉只读位——只读文件在 Windows 上删不掉（``os.unlink`` → PermissionError）。
+
+    用 ``os.chmod`` 而不是起 ``attrib.exe``：**不产生任何子进程**（构建机上起控制台
+    子进程会在用户桌面闪黑框）。实测：``os.chmod(p, stat.S_IREAD)`` 后 ``os.remove``
+    报 PermissionError；``os.chmod(p, stat.S_IWRITE)`` 后即可删除。
+    """
+    root = Path(path)
+    if not root.exists():
+        return
+    for p in [root, *root.rglob("*")]:
+        try:
+            os.chmod(p, stat.S_IWRITE)
+        except OSError:
+            pass
+
+
 def rmtree_cleanup(path, tries=10, delay=0.2):
     """删掉临时目录；**返回 True 仅当删后回读确认不存在**。
 
-    先放日志句柄再删；对瞬时锁重试。删成功即从登记表注销。
+    先解只读、再放日志句柄、再删；对瞬时锁重试，每次重试前重做前两步（句柄可能在
+    删除过程中被重新建立——``log_kit`` 的 ``get_logger`` 是惰性 + 模块级缓存）。
+    删成功即从登记表注销。
     """
     path = str(path)
     for _ in range(max(1, tries)):
+        clear_readonly(path)
         _drop_log_handlers()
         try:
             shutil.rmtree(path, ignore_errors=True)
@@ -204,18 +254,26 @@ def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
 
 
 def _atexit_sweep():
-    """退出钩子：兜住异常退出（未捕获异常 / sys.exit）。
+    """退出钩子：兜住异常退出（未捕获异常 / sys.exit），**并打印证据行**。
 
+    覆盖范围：异常 / ``sys.exit()`` / 正常走到结尾（正常结尾时 ``_LIVE`` 已空，不做事）。
     只清本进程登记的目录（``_LIVE``），不碰别人的、不碰硬崩溃留下的（那个靠下次启动 sweep）。
+    **打印而非静默**：静默兜底无法与"本来就干净"区分（判据·临时目录归属 的同一课）。
+    清理过的根记入 ``SWEPT``——测试可断言它为空，非空即"有测试中途崩溃过"。
     """
     try:
         pending = [p for p in list(_LIVE) if os.path.exists(p)]
         for path in pending:
-            rmtree_cleanup(path)
+            rmtree_cleanup(path)          # 成功即从 _LIVE 注销
+        still = [p for p in pending if os.path.exists(p)]
+        SWEPT.extend(pending)
         if pending:
-            _emit(None, "[temp_kit] exit hook swept %d dir(s)" % len(pending))
-    except Exception:
-        pass
+            _emit(None, "[temp_kit] exit hook swept %d dir(s) (test crashed?): %s"
+                   % (len(pending), pending))
+        if still:
+            _emit(None, "[temp_kit] exit hook could not remove (real residue): %s" % (still,))
+    except Exception as exc:              # 兜底自身绝不能再抛
+        _emit(None, "[temp_kit] exit hook failed: %r" % (exc,))
 
 
 atexit.register(_atexit_sweep)

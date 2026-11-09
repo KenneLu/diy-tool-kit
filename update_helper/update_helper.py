@@ -136,6 +136,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from template import temp_kit
 from template.appconfig import APP_ID, EXE_NAME, REPO_NAME, REPO_OWNER
 
 REPO = f"{REPO_OWNER}/{REPO_NAME}"
@@ -587,6 +588,8 @@ def download_and_prepare(latest, target_dir, update_dir, log=lambda *a: None,
     `STAGE INVALID`——安装目录未动，但更新装不上。）
     """
     update_dir = Path(update_dir)
+    # 给暂存目录打**标记文件**：门禁/sweep 据此识别（不靠名字前缀，名字会被仿冒）。
+    temp_kit.mark_staging(update_dir)
     base = f"https://github.com/{repo or REPO}/releases/download/v{latest}"
     stem = f"{APP_ID}-{latest}-windows-x64"
     zip_path = update_dir / (stem + ".zip")
