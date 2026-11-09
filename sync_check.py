@@ -14,6 +14,7 @@
 #   python sync_check.py --roots dsh-helper  # 只查指定工具仓
 
 import argparse
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -96,6 +97,39 @@ def check_tool(name: str) -> tuple[bool, list[str]]:
     return red, lines
 
 
+def check_gate_wrappers(roots: list[str]) -> tuple[bool, list[str]]:
+    """门禁薄封装一致性（判据单一来源，防漂移）。
+
+    门禁是**判据**：4 份两套实现 = 两个标准，会漂移（假绿/假红）。故 4 份薄封装必须
+    **逐字节相同**（sha256），且必须调用模板的 `temp_kit.gate_*`（不许本地另写一套）。
+    """
+    rel = "tests/temp_gate.py"
+    lines: list[str] = []
+    red = False
+    hashes: dict[str, list[str]] = {}
+    for name in roots:
+        p = PARENT / name / rel
+        if not p.is_file():
+            red = True
+            lines.append(f"[GATE-DRIFT] {name}: 缺 {rel}（未装门禁）")
+            continue
+        body = p.read_text(encoding="utf-8", errors="replace")
+        if "temp_kit.gate_" not in body:
+            red = True
+            lines.append(f"[GATE-DRIFT] {name}: {rel} 未调用 temp_kit.gate_*（本地另写了一套判据）")
+        hashes.setdefault(hashlib.sha256(p.read_bytes()).hexdigest(), []).append(name)
+    if len(hashes) > 1:
+        red = True
+        lines.append("[GATE-DRIFT] 门禁薄封装不一致（判据必须单一来源）：")
+        for digest, names in hashes.items():
+            lines.append(f"          sha256:{digest[:12]}  {', '.join(names)}")
+    elif hashes:
+        digest, names = next(iter(hashes.items()))
+        lines.append(f"[ok] 门禁薄封装 {len(names)} 份一致（sha256:{digest[:12]}），"
+                     f"且调用 temp_kit.gate_*")
+    return red, lines
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="submodule 借条检查：指针落后→黄 / 私改→红")
     ap.add_argument("--roots", nargs="*", default=None,
@@ -110,7 +144,12 @@ def main() -> int:
         for ln in out_lines:
             print(ln)
 
-    print(f"\n结果：{'红——存在绕过借条的私改，阻断（exit 1）' if any_red else '绿——无阻断项（黄灯不阻断，exit 0）'}")
+    gate_red, gate_lines = check_gate_wrappers(roots)
+    any_red = any_red or gate_red
+    for ln in gate_lines:
+        print(ln)
+
+    print(f"\n结果：{'红——存在绕过借条的私改/门禁漂移，阻断（exit 1）' if any_red else '绿——无阻断项（黄灯不阻断，exit 0）'}")
     return 1 if any_red else 0
 
 
