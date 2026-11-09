@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+# TEMPLATE-MODULE: temp_kit | TEMPLATE-VER: 1.0.0
+# 1.0.0：软件临时目录标准件（每工具独立、系统临时目录子目录、四层清理）。
+"""temp_kit — 软件临时目录标准件（每工具独立，系统临时目录子目录）。
+
+【路径】``%TEMP%\\<APP_ID>\\<场景>-<YYYYMMDD-HHMMSS>-<6位随机>\\``
+  —— 工具名即目录名，归属一眼可见；子目录带场景与时间戳，可辨用途。
+
+【四层清理】（测试/构建/产品启动共用同一套）
+  ① 退出删：进程正常退出时显式删掉自己建的目录（``rmtree_cleanup``）；
+  ② 退出钩子：异常退出（未捕获异常 / ``sys.exit``）时由 ``atexit`` 兜一次；
+  ③ 保留 N=3：最多保留最近 3 个目录，超出的删（pytest 的工业做法）；
+  ④ 年龄上限 24h：超过 24 小时的目录强制删（兜住长期不跑的残留）。
+  ③④ 由 ``sweep()`` 执行，**产品启动时**和**跑测试前**各调一次。
+
+【崩溃日志】``<LOG_DIR>\\crash\\<场景>-<时间戳>-<随机>.log``
+  —— 一件一文件，不追加进主日志；保留最近 10 份（对齐 Windows WER 的 DumpCount）。
+  崩溃日志**不放临时目录**：临时目录会被清理，证据放进去会丢。
+
+【update 暂存例外】更新暂存（``<APP_ID>-update-*``）**不参与** N=3 / 24h 计数，
+  由 ``update_helper.sweep_stale_update_dirs`` 按 >1h 规则单独处理——它可能跨很长时间
+  （下载 + 校验 + 解包），按 N=3 或 24h 删会破坏正在进行的更新。
+
+工具侧零配置继承：从参数卡 ``APP_ID`` 自动取工具名，不写路径、不写保留数、不写年龄上限。
+"""
+import atexit
+import logging
+import os
+import re
+import secrets
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+try:  # 参数卡（工具自持，借条外）；无卡时用 kit 出厂默认
+    from template.appconfig import APP_ID
+except ImportError:  # pragma: no cover - kit 独立使用
+    APP_ID = "my-helper"
+
+try:
+    from template.paths import LOG_DIR
+except ImportError:  # pragma: no cover - kit 独立使用
+    LOG_DIR = Path(tempfile.gettempdir()) / APP_ID / "logs"
+
+# ---- 参数（工具侧不写，一律走这里） ----
+KEEP_RECENT = 3                 # 保留最近 N 个
+MAX_AGE_SEC = 24 * 60 * 60      # 年龄上限 24 小时
+CRASH_KEEP = 10                 # 崩溃日志保留份数（对齐 Windows WER DumpCount=10）
+_RAND_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+# 标准临时目录的命名：<场景>-<YYYYMMDD-HHMMSS>-<6位随机>
+_ENTRY_RE = re.compile(r"^.+-\d{8}-\d{6}-[a-z0-9]{6}$")
+_TS_FORMAT = "%Y%m%d-%H%M%S"
+
+# 登记表：本进程建的目录（供退出钩子兜底；进程消失即失效，硬崩溃靠下次启动 sweep）
+_LIVE = {}
+
+
+def _rand6():
+    return "".join(secrets.choice(_RAND_ALPHABET) for _ in range(6))
+
+
+def _emit(log, message):
+    """清理证据：有 log 回调走回调，否则走标准日志。"""
+    if log is not None:
+        try:
+            log(message)
+            return
+        except Exception:
+            pass
+    logger = logging.getLogger(APP_ID)
+    if logger.handlers:
+        try:
+            logger.info(message)
+            return
+        except Exception:
+            pass
+    print(message, flush=True)
+
+
+def temp_root():
+    """本工具的临时根：``%TEMP%\\<APP_ID>\\``。"""
+    return Path(tempfile.gettempdir()) / APP_ID
+
+
+def scratch_dir(scene="scratch"):
+    """建一个临时目录：``%TEMP%\\<APP_ID>\\<scene>-<时间戳>-<6位随机>\\``。
+
+    建好即登记，供退出钩子兜底。
+    """
+    root = temp_root()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / ("%s-%s-%s" % (scene, time.strftime(_TS_FORMAT), _rand6()))
+    path.mkdir(parents=True, exist_ok=False)
+    _LIVE[str(path)] = scene
+    return path
+
+
+def _drop_log_handlers():
+    """放掉 RotatingFileHandler 占住的日志文件（Windows 下 Python 的 open 不带
+    FILE_SHARE_DELETE，被占住的目录删不掉）。"""
+    for name in list(logging.Logger.manager.loggerDict):
+        try:
+            lg = logging.getLogger(name)
+        except Exception:
+            continue
+        for handle in lg.handlers[:]:
+            try:
+                handle.close()
+            except Exception:
+                pass
+            try:
+                lg.removeHandler(handle)
+            except Exception:
+                pass
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+
+
+def rmtree_cleanup(path, tries=10, delay=0.2):
+    """删掉临时目录；**返回 True 仅当删后回读确认不存在**。
+
+    先放日志句柄再删；对瞬时锁重试。删成功即从登记表注销。
+    """
+    path = str(path)
+    for _ in range(max(1, tries)):
+        _drop_log_handlers()
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+        except Exception:
+            pass
+        if not os.path.exists(path):
+            _LIVE.pop(path, None)
+            return True
+        time.sleep(delay)
+    return not os.path.exists(path)
+
+
+def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
+    """保留最近 ``keep`` 个标准临时目录 + 清超过 ``max_age`` 的；返回清理数。
+
+    只处理**符合标准命名**的目录（``<场景>-<时间戳>-<随机>``）；不符合的
+    （如 ``<APP_ID>-update-*`` 更新暂存）原样跳过，交给 update_helper 自己的清扫。
+    每次清理都打印证据（删了什么、为什么删）。
+    """
+    root = temp_root()
+    if not root.is_dir():
+        return 0
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return 0
+    removed = 0
+    now = time.time()
+    for index, entry in enumerate(entries):
+        if not entry.is_dir():
+            continue
+        if not _ENTRY_RE.match(entry.name):
+            continue
+        try:
+            age = now - entry.stat().st_mtime
+        except OSError:
+            continue
+        if index < keep and age < max_age:
+            continue
+        reason = "age>%ds" % max_age if age >= max_age else "beyond keep=%d" % keep
+        _drop_log_handlers()
+        try:
+            shutil.rmtree(entry, ignore_errors=True)
+        except Exception:
+            pass
+        if not entry.exists():
+            _LIVE.pop(str(entry), None)
+            removed += 1
+            _emit(log, "[temp_kit] swept %s (%s)" % (entry.name, reason))
+    return removed
+
+
+def _atexit_sweep():
+    """退出钩子：兜住异常退出（未捕获异常 / sys.exit）。
+
+    只清本进程登记的目录（``_LIVE``），不碰别人的、不碰硬崩溃留下的（那个靠下次启动 sweep）。
+    """
+    try:
+        pending = [p for p in list(_LIVE) if os.path.exists(p)]
+        for path in pending:
+            rmtree_cleanup(path)
+        if pending:
+            _emit(None, "[temp_kit] exit hook swept %d dir(s)" % len(pending))
+    except Exception:
+        pass
+
+
+atexit.register(_atexit_sweep)
+
+
+# ---- 崩溃日志：一件一文件，保留最近 10 份（对齐 Windows WER） ----
+
+def crash_log_dir():
+    """崩溃日志目录：``<LOG_DIR>\\crash\\``。"""
+    path = LOG_DIR / "crash"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def write_crash_log(scene, text):
+    """写一条崩溃日志：``<LOG_DIR>\\crash\\<scene>-<时间戳>-<随机>.log``；返回路径或 None。
+
+    一件一文件（不追加进主日志），写完按保留最近 10 份轮转。
+    """
+    directory = crash_log_dir()
+    if not directory.is_dir():
+        return None
+    name = "%s-%s-%s.log" % (scene, time.strftime(_TS_FORMAT), _rand6())
+    path = directory / name
+    try:
+        path.write_text("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text), encoding="utf-8")
+    except Exception:
+        return None
+    _rotate_crash_logs(directory)
+    return path
+
+
+def _rotate_crash_logs(directory, keep=CRASH_KEEP):
+    try:
+        entries = sorted(directory.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for entry in entries[keep:]:
+        try:
+            entry.unlink()
+        except OSError:
+            pass
