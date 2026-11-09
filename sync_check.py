@@ -102,8 +102,12 @@ def check_gate_wrappers(roots: list[str]) -> tuple[bool, list[str]]:
 
     门禁是**判据**：4 份两套实现 = 两个标准，会漂移（假绿/假红）。故 4 份薄封装必须
     **逐字节相同**（sha256），且必须调用模板的 `temp_kit.gate_*`（不许本地另写一套）。
+
+    **只覆盖本方案在治的 4 个工具**；独立工具（如 `render-before-code`）不在范围内，跳过。
     """
     rel = "tests/temp_gate.py"
+    out_of_scope = {"render-before-code"}   # 独立工具，不在本方案范围
+    roots = [r for r in roots if r not in out_of_scope]
     lines: list[str] = []
     red = False
     hashes: dict[str, list[str]] = {}
