@@ -68,9 +68,51 @@ def ensure_user_dirs():
     USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
+def migrate_log_dir(log=None):
+    """把旧 ``log\\`` 的历史日志迁移到 ``logs\\``（一次性、幂等、保持文件名与时间戳）。
+
+    升级后工具只读写 ``logs\\``；旧 ``log\\`` 不再使用。规则：
+
+    * **文件直接搬过去**（保持原文件名与时间戳）；
+    * 目标已存在同名文件**不覆盖**（避免把新写的日志盖掉）；
+    * 旧目录搬空后才删；有删不掉的（被占用等）就留着，**不拦启动**；
+    * 幂等：已迁移过的再跑一次不会重复搬。
+
+    ``log`` 为可选回调（传了才打印迁移结果）；默认静默（import 期跑，没有日志器）。
+    """
+    old = USER_DATA_DIR / "log"
+    new = USER_DATA_DIR / "logs"
+    if not old.is_dir():
+        return 0
+    try:
+        new.mkdir(parents=True, exist_ok=True)
+        entries = list(old.iterdir())
+    except OSError:
+        return 0
+    moved = 0
+    for entry in entries:
+        dst = new / entry.name
+        if dst.exists():
+            continue
+        try:
+            shutil.move(str(entry), str(dst))
+            moved += 1
+        except OSError as exc:  # 被占用（活实例的日志句柄）→ 留着，下次再搬
+            if log is not None:
+                log(f"log dir migrate skipped {entry.name}: {exc}")
+    try:
+        old.rmdir()
+    except OSError:
+        pass
+    if moved and log is not None:
+        log(f"log dir migrated: {moved} file(s) from log/ to logs/")
+    return moved
+
+
 def seed_config():
     """首次运行（数据区还没有 config.json）时，从旧位置迁移一份作初始配置。"""
     ensure_user_dirs()
+    migrate_log_dir()   # 旧 log\ -> logs\（一次性；import 期跑，静默）
     if CONFIG_PATH.exists():
         return CONFIG_PATH
     try:
