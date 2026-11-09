@@ -105,32 +105,32 @@ def check_gate_wrappers(roots: list[str]) -> tuple[bool, list[str]]:
 
     **只覆盖本方案在治的 4 个工具**；独立工具（如 `render-before-code`）不在范围内，跳过。
     """
-    rel = "tests/temp_gate.py"
+    rels = ("tests/temp_gate.py", "tests/temp_gate_selfcheck.py")
     out_of_scope = {"render-before-code"}   # 独立工具，不在本方案范围
     roots = [r for r in roots if r not in out_of_scope]
     lines: list[str] = []
     red = False
-    hashes: dict[str, list[str]] = {}
-    for name in roots:
-        p = PARENT / name / rel
-        if not p.is_file():
+    for rel in rels:
+        hashes: dict[str, list[str]] = {}
+        for name in roots:
+            p = PARENT / name / rel
+            if not p.is_file():
+                red = True
+                lines.append(f"[GATE-DRIFT] {name}: 缺 {rel}（未装门禁件）")
+                continue
+            body = p.read_text(encoding="utf-8", errors="replace")
+            if "temp_kit.gate_" not in body:
+                red = True
+                lines.append(f"[GATE-DRIFT] {name}: {rel} 未调用 temp_kit.gate_*（本地另写了一套判据）")
+            hashes.setdefault(hashlib.sha256(p.read_bytes()).hexdigest(), []).append(name)
+        if len(hashes) > 1:
             red = True
-            lines.append(f"[GATE-DRIFT] {name}: 缺 {rel}（未装门禁）")
-            continue
-        body = p.read_text(encoding="utf-8", errors="replace")
-        if "temp_kit.gate_" not in body:
-            red = True
-            lines.append(f"[GATE-DRIFT] {name}: {rel} 未调用 temp_kit.gate_*（本地另写了一套判据）")
-        hashes.setdefault(hashlib.sha256(p.read_bytes()).hexdigest(), []).append(name)
-    if len(hashes) > 1:
-        red = True
-        lines.append("[GATE-DRIFT] 门禁薄封装不一致（判据必须单一来源）：")
-        for digest, names in hashes.items():
-            lines.append(f"          sha256:{digest[:12]}  {', '.join(names)}")
-    elif hashes:
-        digest, names = next(iter(hashes.items()))
-        lines.append(f"[ok] 门禁薄封装 {len(names)} 份一致（sha256:{digest[:12]}），"
-                     f"且调用 temp_kit.gate_*")
+            lines.append(f"[GATE-DRIFT] {rel} 薄封装不一致（判据必须单一来源）：")
+            for digest, names in hashes.items():
+                lines.append(f"          sha256:{digest[:12]}  {', '.join(names)}")
+        elif hashes:
+            digest, names = next(iter(hashes.items()))
+            lines.append(f"[ok] {rel} {len(names)} 份一致（sha256:{digest[:12]}），且调用 temp_kit.gate_*")
     return red, lines
 
 
