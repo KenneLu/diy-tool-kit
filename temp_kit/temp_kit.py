@@ -38,10 +38,20 @@ try:  # 参数卡（工具自持，借条外）；无卡时用 kit 出厂默认
 except ImportError:  # pragma: no cover - kit 独立使用
     APP_ID = "my-helper"
 
-try:
-    from template.paths import LOG_DIR
-except ImportError:  # pragma: no cover - kit 独立使用
-    LOG_DIR = Path(tempfile.gettempdir()) / APP_ID / "logs"
+# LOG_DIR 必须**惰性**取：template.paths 在导入时就把 USER_DATA_DIR/LOG_DIR 算死，
+# 而测试/工具常在 import 之后才设 DSH_HELPER_DATA_DIR（如 tests/_cleanup）。
+_LOG_DIR = None
+
+
+def _log_dir():
+    global _LOG_DIR
+    if _LOG_DIR is None:
+        try:
+            from template.paths import LOG_DIR as _path_log_dir
+            _LOG_DIR = _path_log_dir
+        except ImportError:  # pragma: no cover - kit 独立使用
+            _LOG_DIR = Path(tempfile.gettempdir()) / APP_ID / "logs"
+    return _LOG_DIR
 
 # ---- 参数（工具侧不写，一律走这里） ----
 KEEP_RECENT = 3                 # 保留最近 N 个
@@ -201,7 +211,7 @@ atexit.register(_atexit_sweep)
 
 def crash_log_dir(base=None):
     """崩溃日志目录：``<base>\\crash\\``（base 默认 LOG_DIR）。"""
-    root = Path(base) if base is not None else LOG_DIR
+    root = Path(base) if base is not None else _log_dir()
     path = root / "crash"
     try:
         path.mkdir(parents=True, exist_ok=True)
