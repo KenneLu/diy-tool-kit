@@ -98,13 +98,12 @@ def temp_root():
 
 
 def is_update_staging(name):
-    """是否为 update 暂存（``<APP_ID>-update*``）——**名字前缀兜底判据**。
+    """名字是否形如 update 暂存（``<APP_ID>-update*``）——**仅用于警告，不用于豁免**。
 
-    暂存归 ``update_helper.sweep_stale_update_dirs`` 管（单例、可能跨很长时间），
-    **不参与**普通临时目录的保留计数，**门禁也不该把它当泄漏**。
-
-    ⚠️ 名字前缀**会被仿冒**（任何泄漏都能叫 ``<APP_ID>-update-xxx``），所以**新建**的
-    暂存应打**标记文件**（``mark_staging`` / ``is_managed_staging``），门禁**两条都认**。
+    ⚠️ 名字前缀**会被仿冒**（任何泄漏都能叫 ``<APP_ID>-update-xxx``）。豁免**只认**
+    ``mark_staging`` 写的**标记文件**（工具自己写的，不可仿冒）。前缀命中但无标记时，
+    按**普通残留**处理并打印警告（``_prefix_only``）。
+    **弃用条件**：4 工具全部走 ``mark_staging`` 后删除本函数（或降级为纯探针）。
     """
     return name.startswith(APP_ID + "-update")
 
@@ -126,11 +125,23 @@ def mark_staging(path):
 
 
 def is_managed_staging(path):
-    """``path`` 是否是打了标记的 update 暂存目录（按**标记文件**识别）。"""
+    """``path`` 是否是打了标记的 update 暂存目录（按**标记文件**识别）。
+
+    豁免**只认这个**——标记是工具自己写的、**不可仿冒**；名字前缀任何人都能起。
+    """
     try:
         return Path(path, STAGING_MARKER).is_file()
     except OSError:
         return False
+
+
+def _prefix_only(path, name):
+    """前缀命中但**无标记**——疑似旧残留/仿冒。
+
+    **不豁免**（豁免只认标记文件，标记是工具自己写的、不可仿冒；名字前缀任何人都能起）。
+    仅用于**警告**，提示「按普通残留处理」。
+    """
+    return is_update_staging(name) and not is_managed_staging(path)
 
 
 # ---- 门禁：跑测试前后扫 `%TEMP%\<APP_ID>*`，本次新增 = 0 ----
@@ -144,30 +155,35 @@ def _gate_baseline_path():
     return Path(RUN_DIR) / "build" / "temp-baseline.txt"
 
 
-def gate_entries():
+def gate_entries(warn=None):
     """扫 `%TEMP%\\<APP_ID>*`——**不只扫 `%TEMP%\\<APP_ID>\\`**。
 
     旧形态的残留是**根级**的 `%TEMP%\\<APP_ID>-<随机>`（目录或文件），只扫子目录会漏掉。
     排除：`%TEMP%\\<APP_ID>` **目录本身**（本工具临时根，不是泄漏）；
-    **update 暂存**（按标记文件识别，名字前缀兜底）。
+    **update 暂存**——豁免**只认标记文件**（不可仿冒）。
     子目录内的条目加 `<APP_ID>/` 前缀，避免与根级旧形态同名混淆。
+
+    ``warn``：前缀命中但无标记时调用（默认 print）——提示「疑似旧残留/仿冒，按普通残留处理」。
     """
+    emit = warn if warn is not None else (lambda msg: print(msg, flush=True))
     temp = Path(tempfile.gettempdir())
     prefix = APP_ID
     out = set()
     root = temp / prefix
-
-    def _managed(path, name):
-        return is_managed_staging(path) or is_update_staging(name)
-
     try:
         if root.is_dir():
             for p in root.iterdir():
-                if _managed(p, p.name):
+                if is_managed_staging(p):
                     continue
+                if _prefix_only(p, p.name):
+                    emit("[GATE][WARN] %s matches <APP_ID>-update* but has no marker - "
+                         "treating as a normal residue (legacy or spoof)" % p.name)
                 out.add("%s/%s" % (prefix, p.name))
         for p in temp.iterdir():
-            if p.name != prefix and p.name.startswith(prefix) and not _managed(p, p.name):
+            if p.name != prefix and p.name.startswith(prefix) and not is_managed_staging(p):
+                if _prefix_only(p, p.name):
+                    emit("[GATE][WARN] %s matches <APP_ID>-update* but has no marker - "
+                         "treating as a normal residue (legacy or spoof)" % p.name)
                 out.add(p.name)
     except OSError:
         pass
@@ -284,8 +300,16 @@ def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
     entries = []
     for entry in all_entries:
         try:
-            if entry.is_dir() and _ENTRY_RE.match(entry.name):
-                entries.append(entry)
+            if not entry.is_dir():
+                continue
+            if is_managed_staging(entry):
+                continue   # 打了标记的 update 暂存：豁免（只认标记）
+            if not _ENTRY_RE.match(entry.name):
+                if _prefix_only(entry, entry.name):
+                    _emit(log, "[temp_kit][WARN] %s matches <APP_ID>-update* but has no marker - "
+                           "treating as a normal residue" % entry.name)
+                continue   # 非标准命名（旧残留等）不参与计数
+            entries.append(entry)
         except OSError:
             continue
     removed = 0
