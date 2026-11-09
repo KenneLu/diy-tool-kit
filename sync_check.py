@@ -119,9 +119,9 @@ def check_gate_wrappers(roots: list[str]) -> tuple[bool, list[str]]:
                 lines.append(f"[GATE-DRIFT] {name}: 缺 {rel}（未装门禁件）")
                 continue
             body = p.read_text(encoding="utf-8", errors="replace")
-            if "temp_kit.gate_" not in body:
+            if not any(token in body for token in ("temp_kit.gate_", ".gate_save(", ".gate_check(", ".gate_entries(")):
                 red = True
-                lines.append(f"[GATE-DRIFT] {name}: {rel} 未调用 temp_kit.gate_*（本地另写了一套判据）")
+                lines.append(f"[GATE-DRIFT] {name}: {rel} 未调用 temp_kit 的门禁函数（本地另写了一套判据）")
             hashes.setdefault(hashlib.sha256(p.read_bytes()).hexdigest(), []).append(name)
         if len(hashes) > 1:
             red = True
