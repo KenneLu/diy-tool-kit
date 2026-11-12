@@ -438,7 +438,7 @@ def write_crash_log(scene, text, directory=None, warn=None):
     fallback = temp_root() / "crash"
     path = _write_crash_one(fallback, scene, text)
     if path is not None:
-        emit("[temp_kit][WARN] 用户数据区不可写，崩溃日志落到 %TEMP%\\%s\\crash\\"
+        emit("[temp_kit][WARN] 用户数据区不可写，崩溃日志落到 %%TEMP%%\\%s\\crash\\"
              "（%%TEMP%% 会被清理，证据可能丢）：首选 %s" % (APP_ID, target))
     return path
 
