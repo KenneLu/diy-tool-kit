@@ -178,8 +178,13 @@ def _gate_baseline_path():
 def gate_entries(warn=None):
     """扫 `%TEMP%\\<APP_ID>\\` **内部**条目（收窄：只认工具目录本身）。
 
-    排除 update 暂存（**只认标记文件**，不可仿冒；名字前缀仅用于警告）。
-    ``warn``：前缀命中但无标记时调用（默认 print）。
+    排除：
+    - update 暂存（**只认标记文件**，不可仿冒；名字前缀仅用于警告）；
+    - 崩溃日志兜底目录 ``crash``（``CRASH_DIR_NAME``）——它是「首选不可写时」的**证据**，
+      ``sweep`` 也显式豁免；门禁同样不把它当泄漏，否则「证据被门禁当成泄漏」自相矛盾。
+      存在时打印**警告**（提示兜底触发过），但不进判据、不报红。
+
+    ``warn``：警告回调（默认 print）。
 
     **旧形态残留**（`%TEMP%\\<APP_ID>-*`，在 `%TEMP%` 根）**不在判据内**——它们由存量
     一次性清理处理（见 ``legacy_entries()`` 的警告级观察与文档）。
@@ -192,6 +197,12 @@ def gate_entries(warn=None):
     try:
         if root.is_dir():
             for p in root.iterdir():
+                if p.name == CRASH_DIR_NAME:
+                    # 崩溃日志兜底目录：证据，不是泄漏（sweep 也显式豁免）。
+                    # 打印警告提示「兜底触发过」，但不进判据。
+                    emit("[GATE][WARN] %s exists (crash-log fallback was triggered; "
+                         "evidence, not a leak)" % p.name)
+                    continue
                 if is_managed_staging(p):
                     continue
                 if _prefix_only(p, p.name):
