@@ -164,7 +164,7 @@ def _prefix_only(path, name):
     return is_update_staging(name) and not is_managed_staging(path)
 
 
-# ---- 门禁：跑测试前后扫 `%TEMP%\<APP_ID>*`，本次新增 = 0 ----
+# ---- 门禁：跑测试前后扫 `%TEMP%\<APP_ID>\`（收窄：只认工具目录本身），本次新增 = 0 ----
 
 def _gate_baseline_path():
     """门禁基线文件：放工具仓 ``build/``（dev 态=仓库根，不落在 %TEMP% 里被自己扫到）。"""
