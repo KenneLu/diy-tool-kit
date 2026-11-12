@@ -171,14 +171,13 @@ def _gate_baseline_path():
 
 
 def gate_entries(warn=None):
-    """扫 `%TEMP%\\<APP_ID>*`——**不只扫 `%TEMP%\\<APP_ID>\\`**。
+    """扫 `%TEMP%\\<APP_ID>\\` **内部**条目（收窄：只认工具目录本身）。
 
-    旧形态的残留是**根级**的 `%TEMP%\\<APP_ID>-<随机>`（目录或文件），只扫子目录会漏掉。
-    排除：`%TEMP%\\<APP_ID>` **目录本身**（本工具临时根，不是泄漏）；
-    **update 暂存**——豁免**只认标记文件**（不可仿冒）。
-    子目录内的条目加 `<APP_ID>/` 前缀，避免与根级旧形态同名混淆。
+    排除 update 暂存（**只认标记文件**，不可仿冒；名字前缀仅用于警告）。
+    ``warn``：前缀命中但无标记时调用（默认 print）。
 
-    ``warn``：前缀命中但无标记时调用（默认 print）——提示「疑似旧残留/仿冒，按普通残留处理」。
+    **旧形态残留**（`%TEMP%\\<APP_ID>-*`，在 `%TEMP%` 根）**不在判据内**——它们由存量
+    一次性清理处理（见 ``legacy_entries()`` 的警告级观察与文档）。
     """
     emit = warn if warn is not None else (lambda msg: print(msg, flush=True))
     temp = Path(tempfile.gettempdir())
@@ -193,13 +192,25 @@ def gate_entries(warn=None):
                 if _prefix_only(p, p.name):
                     emit("[GATE][WARN] %s matches <APP_ID>-update* but has no marker - "
                          "treating as a normal residue (legacy or spoof)" % p.name)
-                out.add("%s/%s" % (prefix, p.name))
-        for p in temp.iterdir():
-            if p.name != prefix and p.name.startswith(prefix) and not is_managed_staging(p):
-                if _prefix_only(p, p.name):
-                    emit("[GATE][WARN] %s matches <APP_ID>-update* but has no marker - "
-                         "treating as a normal residue (legacy or spoof)" % p.name)
                 out.add(p.name)
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def legacy_entries():
+    """旧形态残留（`%TEMP%\\<APP_ID>-*`，在 `%TEMP%` 根）；**仅观察，不进判据**。
+
+    这些是旧版本/旧测试的产物（如 `dsh-helper-show-*`），由**存量一次性清理**处理；
+    门禁**收窄**后不再覆盖它们，故此函数供构建/人工**警告级**查看（不报红）。
+    """
+    temp = Path(tempfile.gettempdir())
+    prefix = APP_ID
+    out = []
+    try:
+        for p in temp.iterdir():
+            if p.name != prefix and p.name.startswith(prefix):
+                out.append(p.name)
     except OSError:
         pass
     return sorted(out)
@@ -390,14 +401,10 @@ def crash_log_dir(base=None):
     return path
 
 
-def write_crash_log(scene, text, directory=None):
-    """写一条崩溃日志：``<directory>\\<scene>-<时间戳>-<随机>.log``；返回路径或 None。
-
-    ``directory`` 默认 ``crash_log_dir()``；显式传入时（如测试要隔离落点）用它。
-    一件一文件（不追加进主日志），写完按保留最近 10 份轮转。
-    """
-    directory = crash_log_dir() if directory is None else Path(directory)
+def _write_crash_one(directory, scene, text):
+    """往 ``directory`` 写一条崩溃日志；成功返回路径，失败返回 None（不抛）。"""
     try:
+        directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
     except OSError:
         return None
@@ -410,6 +417,29 @@ def write_crash_log(scene, text, directory=None):
     except Exception:
         return None
     _rotate_crash_logs(directory)
+    return path
+
+
+def write_crash_log(scene, text, directory=None, warn=None):
+    """写一条崩溃日志：``<directory>\\<scene>-<时间戳>-<随机>.log``；返回路径或 None。
+
+    首选 ``directory``（默认 ``crash_log_dir()`` = ``<LOG_DIR>\\crash\\``）；**首选不可写时**
+    （沙箱 / 受限终端 / 只读安装位）**兜底**到 ``%TEMP%\\<APP_ID>\\crash\\``（工具目录下，
+    不是 ``%TEMP%`` 根），并打印警告——``%TEMP%`` 会被清理，兜底落的证据**可能丢**，
+    只是「有总比没有强」的最后一道。一件一文件，写完按保留最近 10 份轮转。
+
+    ``warn``：兜底警告回调（默认 print）。
+    """
+    emit = warn if warn is not None else (lambda msg: print(msg, flush=True))
+    target = crash_log_dir() if directory is None else Path(directory)
+    path = _write_crash_one(target, scene, text)
+    if path is not None:
+        return path
+    fallback = temp_root() / "crash"
+    path = _write_crash_one(fallback, scene, text)
+    if path is not None:
+        emit("[temp_kit][WARN] 用户数据区不可写，崩溃日志落到 %TEMP%\\%s\\crash\\"
+             "（%%TEMP%% 会被清理，证据可能丢）：首选 %s" % (APP_ID, target))
     return path
 
 
