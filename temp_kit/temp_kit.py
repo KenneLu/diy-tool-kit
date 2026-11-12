@@ -402,17 +402,16 @@ def crash_log_dir(base=None):
 
 
 def _write_crash_one(directory, scene, text):
-    """往 ``directory`` 写一条崩溃日志；成功返回路径，失败返回 None（不抛）。"""
+    """往 ``directory`` 写一条崩溃日志；成功返回路径，失败返回 None（**宽捕**，不抛）。
+
+    宽捕是刻意的：兜底要覆盖**任何**写失败（不可写 / 受限 / 路径被文件占位 /
+    非 OSError 的异常），否则「首选不可写 → 兜底」这条链会在非 OSError 上断掉。
+    """
     try:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-    if not directory.is_dir():
-        return None
-    name = "%s-%s-%s.log" % (scene, time.strftime(_TS_FORMAT), _rand6())
-    path = directory / name
-    try:
+        name = "%s-%s-%s.log" % (scene, time.strftime(_TS_FORMAT), _rand6())
+        path = directory / name
         path.write_text("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text), encoding="utf-8")
     except Exception:
         return None
