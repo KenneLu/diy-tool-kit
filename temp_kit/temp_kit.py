@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: temp_kit | TEMPLATE-VER: 1.0.0
+# TEMPLATE-MODULE: temp_kit | TEMPLATE-VER: 1.1.0
+# 1.1.0：崩溃日志兜底目录（%TEMP%\<APP_ID>\crash\）**显式排除在 sweep 之外**
+#        （新增 CRASH_DIR_NAME；不再依赖「crash 不符合标准命名」这一隐式事实）。
 # 1.0.0：软件临时目录标准件（每工具独立、系统临时目录子目录、四层清理）。
 """temp_kit — 软件临时目录标准件（每工具独立，系统临时目录子目录）。
 
@@ -15,7 +17,9 @@
 
 【崩溃日志】``<LOG_DIR>\\crash\\<场景>-<时间戳>-<随机>.log``
   —— 一件一文件，不追加进主日志；保留最近 10 份（对齐 Windows WER 的 DumpCount）。
-  崩溃日志**不放临时目录**：临时目录会被清理，证据放进去会丢。
+  首选 ``<LOG_DIR>\\crash\\``；**首选不可写时**（沙箱 / 受限终端 / 只读安装位）兜底到
+  ``%TEMP%\\<APP_ID>\\crash\\``（工具目录下，**不是** ``%TEMP%`` 根），并**打印警告**。
+  兜底目录**显式排除在 sweep 之外**（``CRASH_DIR_NAME``）——证据不能删。
 
 【update 暂存例外】更新暂存（``<APP_ID>-update-*``）**不参与** N=3 / 24h 计数，
   由 ``update_helper.sweep_stale_update_dirs`` 按 >1h 规则单独处理——它可能跨很长时间
@@ -58,6 +62,7 @@ def _log_dir():
 KEEP_RECENT = 3                 # 保留最近 N 个
 MAX_AGE_SEC = 24 * 60 * 60      # 年龄上限 24 小时
 CRASH_KEEP = 10                 # 崩溃日志保留份数（对齐 Windows WER DumpCount=10）
+CRASH_DIR_NAME = "crash"        # 崩溃日志目录名（<LOG_DIR>\crash 与 %TEMP%\<APP_ID>\crash 共用）
 _RAND_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 # 标准临时目录的命名：<场景>-<YYYYMMDD-HHMMSS>-<6位随机>
@@ -330,6 +335,12 @@ def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
                 continue
             if is_managed_staging(entry):
                 continue   # 打了标记的 update 暂存：豁免（只认标记）
+            if entry.name == CRASH_DIR_NAME:
+                # 崩溃日志兜底目录（%TEMP%\<APP_ID>\crash\）：**显式豁免**——它装的是
+                # 「首选不可写时」的崩溃证据，被 sweep 删掉就与「保留证据」直接矛盾。
+                # 不依赖命名规则（``crash`` 恰好不符合标准命名，但那是隐式的、脆弱的：
+                # 命名规则一改就会误删证据）。
+                continue
             if not _ENTRY_RE.match(entry.name):
                 if _prefix_only(entry, entry.name):
                     _emit(log, "[temp_kit][WARN] %s matches <APP_ID>-update* but has no marker - "
@@ -426,6 +437,7 @@ def write_crash_log(scene, text, directory=None, warn=None):
     （沙箱 / 受限终端 / 只读安装位）**兜底**到 ``%TEMP%\\<APP_ID>\\crash\\``（工具目录下，
     不是 ``%TEMP%`` 根），并打印警告——``%TEMP%`` 会被清理，兜底落的证据**可能丢**，
     只是「有总比没有强」的最后一道。一件一文件，写完按保留最近 10 份轮转。
+    兜底目录**显式排除在 sweep 之外**（``CRASH_DIR_NAME``），不会被四层清理删掉。
 
     ``warn``：兜底警告回调（默认 print）。
     """
@@ -434,7 +446,7 @@ def write_crash_log(scene, text, directory=None, warn=None):
     path = _write_crash_one(target, scene, text)
     if path is not None:
         return path
-    fallback = temp_root() / "crash"
+    fallback = temp_root() / CRASH_DIR_NAME
     path = _write_crash_one(fallback, scene, text)
     if path is not None:
         emit("[temp_kit][WARN] 用户数据区不可写，崩溃日志落到 %%TEMP%%\\%s\\crash\\"

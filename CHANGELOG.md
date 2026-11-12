@@ -2,6 +2,17 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## 2026-11-12 (temp_kit 1.1.0：崩溃日志兜底目录显式排除在 sweep 之外)
+
+- `temp_kit` **1.1.0**：崩溃日志兜底目录（`%TEMP%\<APP_ID>\crash\`）**显式排除在 sweep 之外**。
+  - 新增 `CRASH_DIR_NAME` 常量；`sweep()` 显式跳过该目录，不再依赖「`crash` 不符合标准命名」
+    这一**隐式**事实（命名规则一改就会误删证据）。
+  - `write_crash_log()` 的兜底落点改用 `CRASH_DIR_NAME`；模块 docstring 与函数 docstring 同步。
+  - 背景：崩溃日志恢复兜底（首选 `<LOG_DIR>\crash\` 不可写 → `%TEMP%\<APP_ID>\crash\` + 警告）后，
+    兜底目录必须在四层清理中存活，否则「兜底是为了不丢证据」自相矛盾。
+- 附：4 工具侧 `_write_startup_failure_log` / `crash_log` 的注释同步为「首选 + 兜底 + 显式排除」，
+  消除「不放 %TEMP%」与实现的矛盾。
+
 ## 2026-11-09 (temp_kit 1.0.0：软件临时目录标准件)
 
 - 新增 `temp_kit`：软件临时目录与崩溃日志的标准件（每工具独立、系统临时目录子目录）。
