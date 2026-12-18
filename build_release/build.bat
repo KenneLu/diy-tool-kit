@@ -37,18 +37,19 @@ rem Path of the template repo as seen from this tool (for the sync gate).
 set TEMPLATE=..\my-diy-tool-template
 
 rem ---------------------------------------------------------------------------
-rem 0.1 VERSION - single source of truth (point at ONE place: main.py or appconfig.py)
+rem 0.1 VERSION - single source of truth (src\app_params.py; switch path if your
+rem     tool keeps VERSION in src\main.py)
 rem Two-step parse. Do NOT use "tokens=2,*": it hands the REST OF THE LINE to the
 rem variable, so a trailing comment becomes part of the version and turns
-rem RELEASE_DIR into garbage. Rule (naming-and-version): nothing after the closing quote but blanks.
+rem RELEASE_DIR into garbage.
 rem   step 1  split on '='                               ->  "1.4.0"   # comment
 rem   step 2  drop quotes, keep first space-delimited token  ->  1.4.0
 rem ---------------------------------------------------------------------------
 set VERSION=
-for /f "tokens=2 delims==" %%a in ('%SystemRoot%\System32\findstr.exe /b /c:"VERSION = " src\main.py') do set VERSION=%%a
+for /f "tokens=2 delims==" %%a in ('%SystemRoot%\System32\findstr.exe /b /c:"VERSION = " src\app_params.py') do set VERSION=%%a
 if defined VERSION for /f "tokens=1" %%a in ("%VERSION:"=%") do set VERSION=%%a
 if not defined VERSION (
-  echo [ERROR] Cannot read VERSION from src\main.py.
+  echo [ERROR] Cannot read VERSION from src\app_params.py.
   if not defined NOPAUSE pause
   exit /b 1
 )
@@ -146,8 +147,8 @@ if exist tests\*.py (
     exit /b 1
   )
 ) else (
-  echo [ERROR] no tests\ directory - build-gate requires one (capabilities exist, so do
-  echo [ERROR] regressions). Missing tests are a GAP, not an allowed difference.
+  echo [ERROR] no tests\ directory - build checks require one.
+  echo [ERROR] Missing tests are a gap, not an allowed difference.
   if not defined NOPAUSE pause
   exit /b 1
 )
@@ -174,6 +175,14 @@ if exist src\icons.py (
     exit /b 1
   )
 )
+
+echo [BUILD] 3.1b local OTA acceptance (enable for tools with online updater) ...
+rem %PY% src\template\ota_test\run_local_ota_test.py --app-id %APPNAME%
+rem if errorlevel 1 (
+rem   echo [ERROR] local OTA acceptance failed.
+rem   if not defined NOPAUSE pause
+rem   exit /b 1
+rem )
 
 echo [BUILD] 3.2a version metadata (PE FileVersion/ProductVersion) ...
 if not exist build mkdir build
@@ -238,6 +247,7 @@ set "%APP_UC%_CONFIG="
 set "%APP_UC%_DATA_DIR="
 if exist "%RELEASE_DIR%\smoke.log" del /q "%RELEASE_DIR%\smoke.log"
 if exist "%RELEASE_DIR%\log" rmdir /s /q "%RELEASE_DIR%\log"
+if exist "%RELEASE_DIR%\logs" rmdir /s /q "%RELEASE_DIR%\logs"
 if exist "%RELEASE_DIR%\smoke-data" rmdir /s /q "%RELEASE_DIR%\smoke-data"
 if not "%SMOKE_RC%"=="0" (
   echo [ERROR] smoke test failed.
@@ -263,14 +273,11 @@ rem Caller sets TARGET_ABS (absolute dir, NO trailing backslash).
 rem MUST precede any build, rmdir or clean that deletes/overwrites a release dir.
 rem ---------------------------------------------------------------------------
 :guard_target_not_running
-set "RUN_EXE="
-for /f "usebackq delims=" %%p in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-Process -Name '%APPNAME%' -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path)" 2^>nul`) do set "RUN_EXE=%%p"
-if not defined RUN_EXE exit /b 0
-echo [GATE] running instance: %RUN_EXE%
-for %%d in ("%RUN_EXE%") do set "RUN_DIR=%%~dpd"
-set "RUN_DIR=%RUN_DIR:~0,-1%"
-if /i "%RUN_DIR%"=="%TARGET_ABS%" exit /b 1
-exit /b 0
+set "HIT_EXE="
+for /f "usebackq delims=" %%p in (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t = [System.IO.Path]::GetFullPath($env:TARGET_ABS).TrimEnd('\'); Get-Process -Name '%APPNAME%' -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { $d = [System.IO.Path]::GetDirectoryName($_.Path).TrimEnd('\'); if ($d -ieq $t) { $_.Path } } | Select-Object -First 1" 2^>nul`) do set "HIT_EXE=%%p"
+if not defined HIT_EXE exit /b 0
+echo [GATE] running instance in target dir: %HIT_EXE%
+exit /b 1
 
 rem ---------------------------------------------------------------------------
 rem clean: remove release\ - but never the directory a live instance runs from

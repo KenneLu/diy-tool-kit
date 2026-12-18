@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+"""update_helper 隔离单元测试：Zip Slip、快照失败拦截、防重入锁、编码、多语言与清扫。"""
+import hashlib
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import temp_kit  # noqa: E402
+from update_helper import update_helper as uh  # noqa: E402
+
+
+def _make_zip_bytes(entries: dict[str, bytes], symlinks: list[str] | None = None) -> tuple[bytes, str]:
+    with tempfile.TemporaryDirectory(prefix="uh-zip-") as td:
+        zp = Path(td) / "pkg.zip"
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, content in entries.items():
+                z.writestr(name, content)
+            for link_name in symlinks or []:
+                zi = zipfile.ZipInfo(link_name)
+                zi.create_system = 3
+                zi.external_attr = (0o120777 << 16)
+                z.writestr(zi, "/etc/passwd")
+        raw = zp.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+class TestUpdateHelper(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="uh-ut-")
+        self.root = Path(self._tmp.name)
+        uh._PUBLISHED["ready"] = None
+        uh._PUBLISHED["pending_cmd"] = None
+
+    def tearDown(self):
+        uh._PUBLISHED["ready"] = None
+        uh._PUBLISHED["pending_cmd"] = None
+        self._tmp.cleanup()
+
+    def test_zip_slip_traversal_absolute_and_symlink_blocked(self):
+        dest = self.root / "extract"
+        dest.mkdir()
+        bad_names = (
+            "../escape.txt",
+            "/abs/path.txt",
+            "C:\\evil.txt",
+            "C:rel.txt",
+            "\\\\server\\share\\evil.txt",
+            "a/../../escape.txt",
+            "app/sub/C:/evil.txt",
+            "app/file.txt:ads_stream",
+        )
+        for bad_name in bad_names:
+            raw, _ = _make_zip_bytes({bad_name: b"bad", "ok.txt": b"good"})
+            zp = self.root / "bad.zip"
+            zp.write_bytes(raw)
+            with self.assertRaises(RuntimeError):
+                uh._safe_extract_zip(zp, dest, lang="en")
+            self.assertEqual(list(dest.iterdir()), [], f"越界包不得落地任何文件: {bad_name}")
+
+        raw_sym, _ = _make_zip_bytes({"ok.txt": b"good"}, symlinks=["app/link"])
+        zp_sym = self.root / "sym.zip"
+        zp_sym.write_bytes(raw_sym)
+        with self.assertRaises(RuntimeError):
+            uh._safe_extract_zip(zp_sym, dest, lang="zh")
+        self.assertEqual(list(dest.iterdir()), [])
+
+    def test_package_dir_cleared_before_extract_including_readonly(self):
+        pkg_dir = self.root / "update" / "package"
+        stale = pkg_dir / "old-folder" / "stale.exe"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale")
+        os.chmod(stale, stat.S_IREAD)
+
+        uh._prepare_clean_package_dir(pkg_dir)
+        self.assertTrue(pkg_dir.is_dir())
+        self.assertEqual(list(pkg_dir.iterdir()), [])
+
+    def test_apply_script_aborts_on_snapshot_failure_before_purge(self):
+        script = uh.build_apply_script(
+            self.root / "install",
+            self.root / "stage",
+            self.root / "work",
+            self.root / "_backup",
+            self.root / "update.log",
+            exe_name="probe.exe",
+        )
+        self.assertIn('set "SNAP_RC=%ERRORLEVEL%"', script)
+        self.assertIn("if %SNAP_RC% geq 8 goto snapshot_failed", script)
+        self.assertIn(":snapshot_failed", script)
+        self.assertLess(
+            script.index("if %SNAP_RC% geq 8 goto snapshot_failed"),
+            script.index('"%STAGE%" "%TARGET%" /e /purge'),
+        )
+
+    def test_download_creates_dir_before_marking_staging_and_reentry_lock(self):
+        raw, digest = _make_zip_bytes({"my-helper/probe.exe": b"new-bin"})
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_dl(url, dest, timeout=120.0, progress=None):
+            dest_p = Path(dest)
+            dest_p.parent.mkdir(parents=True, exist_ok=True)
+            if dest_p.name.endswith(".zip"):
+                entered.set()
+                release.wait(timeout=5.0)
+                dest_p.write_bytes(raw)
+            else:
+                dest_p.write_text(f"{digest}  pkg.zip\n", encoding="utf-8")
+
+        staging = self.root / "fresh-staging"
+        tmpdir = self.root / "tmp"
+        tmpdir.mkdir()
+        install = self.root / "install"
+        install.mkdir()
+
+        errors = []
+        result = []
+
+        def run_first():
+            try:
+                res = uh.download_and_prepare(
+                    "2.0.0", str(install), str(staging),
+                    exe_name="probe.exe", lang="en",
+                )
+                result.append(res)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(uh, "_download", side_effect=fake_dl), \
+             mock.patch.object(uh, "tempfile", types.SimpleNamespace(gettempdir=lambda: str(tmpdir))):
+            t = threading.Thread(target=run_first)
+            t.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+            # 此时 staging 必须已存在且已写入标记文件
+            self.assertTrue(temp_kit.is_managed_staging(staging))
+            # 并发第二次下载必须被非阻塞锁立即拒绝
+            with self.assertRaises(RuntimeError) as ctx:
+                uh.download_and_prepare("2.0.0", str(install), str(staging), exe_name="probe.exe", lang="en")
+            self.assertIn("already in progress", str(ctx.exception))
+            release.set()
+            t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(result), 1)
+        self.assertTrue(Path(result[0]).is_file())
+
+    def test_require_frozen_guard(self):
+        self.assertFalse(uh.is_frozen_install())
+        with self.assertRaises(RuntimeError) as ctx:
+            uh.download_and_prepare("2.0.0", self.root, self.root / "u", require_frozen=True, lang="en")
+        self.assertIn("frozen", str(ctx.exception).lower())
+
+    def test_write_apply_script_strict_crlf_and_non_ansi_utf8_fallback(self):
+        # 1) 纯 ASCII（mbcs 分支）：输入为 LF-only 时落盘仍须严格 CRLF
+        ascii_path = self.root / "ascii.bat"
+        uh._write_apply_script(ascii_path, "@echo off\nset \"TARGET=C:\\Path\\app\"\necho ok\n")
+        raw_ascii = ascii_path.read_bytes()
+        self.assertNotIn(b"\n", raw_ascii.replace(b"\r\n", b""))
+        self.assertGreaterEqual(raw_ascii.count(b"\r\n"), 3)
+
+        # 2) 非 ANSI Unicode（UTF-8 + chcp 65001 分支）：同样须严格 CRLF 且不丢字符
+        script_path = self.root / "unicode.bat"
+        text = "@echo off\nset \"TARGET=C:\\Path\\uni_更新_αβγ_🚀\\app\"\necho ok\n"
+        uh._write_apply_script(script_path, text)
+        raw = script_path.read_bytes()
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        decoded = raw.decode("utf-8")
+        self.assertTrue(decoded.startswith("@echo off\r\nchcp 65001 >nul\r\n"))
+        self.assertIn("uni_更新_αβγ_🚀", decoded)
+        self.assertNotIn("?", decoded)
+
+    def test_real_cmd_executes_non_ansi_unicode_apply_script(self):
+        if os.name != "nt":
+            self.skipTest("Windows cmd.exe only")
+        uni_dir = self.root / "uni_更新_αβγ_🚀"
+        install = uni_dir / "install"
+        work = uni_dir / "work"
+        stage = work / "package"
+        backup = uni_dir / "_backup"
+        log_file = uni_dir / "update.log"
+        marker = self.root / "restarted.txt"
+        install.mkdir(parents=True)
+        stage.mkdir(parents=True)
+
+        exe_name = "probe.vbs"
+        (install / exe_name).write_text("' old build\r\n", encoding="utf-8")
+        (install / "old.txt").write_text("old", encoding="utf-8")
+        vbs_body = (
+            'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+            f'Set f = fso.CreateTextFile("{str(marker)}", True)\r\n'
+            'f.WriteLine "ok"\r\n'
+            'f.Close\r\n'
+        )
+        (stage / exe_name).write_text(vbs_body, encoding="utf-8")
+        (stage / "new.txt").write_text("new", encoding="utf-8")
+
+        script_text = uh.build_apply_script(
+            install, stage, work, backup, log_file, exe_name=exe_name,
+        )
+        script_path = self.root / "apply_unicode.bat"
+        uh._write_apply_script(script_path, script_text)
+
+        raw = script_path.read_bytes()
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        self.assertIn(b"chcp 65001 >nul\r\n", raw)
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [uh._cmd_exe_path(), "/c", str(script_path)],
+            capture_output=True,
+            creationflags=flags,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr!r} stdout={res.stdout!r}")
+        self.assertTrue((install / "new.txt").is_file())
+        self.assertFalse((install / "old.txt").exists())
+        self.assertTrue((backup / "old.txt").is_file())
+        self.assertFalse(work.exists())
+        self.assertFalse(script_path.exists())
+        log_text = log_file.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("done", log_text)
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not marker.is_file():
+            time.sleep(0.1)
+        self.assertTrue(marker.is_file())
+
+    def test_launch_pending_cmd_uses_full_system32_cmd_path(self):
+        with mock.patch.object(uh.subprocess, "Popen") as mock_popen:
+            ok = uh.launch_pending_cmd(str(self.root / "apply.bat"), log=lambda *a: None)
+            self.assertTrue(ok)
+            argv = mock_popen.call_args[0][0]
+            self.assertTrue(argv[0].lower().endswith("\\system32\\cmd.exe"))
+            flags = mock_popen.call_args[1]["creationflags"]
+            self.assertEqual(flags, getattr(uh.subprocess, "CREATE_NO_WINDOW", 0))
+
+    def test_bilingual_messages_and_sweep_extra_dirs(self):
+        err403 = types.SimpleNamespace(code=403)
+        self.assertIn("配额", uh.http_error_hint(err403, lang="zh"))
+        self.assertIn("rate limit", uh.http_error_hint(err403, lang="en"))
+
+        ok_zh, msg_zh = uh.verify_zip_sha256(self.root / "missing.zip", "", lang="zh")
+        ok_en, msg_en = uh.verify_zip_sha256(self.root / "missing.zip", "", lang="en")
+        self.assertFalse(ok_zh)
+        self.assertFalse(ok_en)
+        self.assertIn("缺少", msg_zh)
+        self.assertIn("missing", msg_en.lower())
+
+        upd = self.root / "custom_update"
+        upd.mkdir()
+        marker = uh.failed_marker_path(upd)
+        marker.write_text("rc=16", encoding="utf-8")
+        note = uh.pop_failed_update_note(upd, log=lambda *a: None, lang="en")
+        self.assertIn("rolled back", note)
+        self.assertIn("rc=16", note)
+        self.assertFalse(marker.exists())
+
+        # sweep_stale_update_dirs(extra_dirs=...)
+        old_stage = self.root / "custom_old_stage"
+        temp_kit.mark_staging(old_stage)
+        ro = old_stage / "ro.bin"
+        ro.write_bytes(b"123")
+        os.chmod(ro, stat.S_IREAD)
+        old_ts = time.time() - 7200
+        os.utime(ro, (old_ts, old_ts))
+        os.utime(old_stage / temp_kit.STAGING_MARKER, (old_ts, old_ts))
+        os.utime(old_stage, (old_ts, old_ts))
+
+        fresh_stage = self.root / "custom_fresh_stage"
+        temp_kit.mark_staging(fresh_stage)
+
+        empty_tmp = self.root / "empty_tmp"
+        empty_tmp.mkdir()
+        with mock.patch.object(uh, "tempfile", types.SimpleNamespace(gettempdir=lambda: str(empty_tmp))):
+            count = uh.sweep_stale_update_dirs(max_age=3600, extra_dirs=[old_stage, fresh_stage])
+        self.assertEqual(count, 1)
+        self.assertFalse(old_stage.exists())
+        self.assertTrue(fresh_stage.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

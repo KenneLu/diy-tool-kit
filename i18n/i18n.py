@@ -1,27 +1,13 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: i18n | TEMPLATE-VER: 2.3.0
-# 2.3.0：轻形态为**唯一家族形态**
-#   （判据：扩展性最强——加语言只加 locales/<lang>.json；可读性由 zh 基准表保底；
-#   配置时只改数据文件）。reme-helper 的重形态（中文即键 + pairs.json）自本版起为
-#   **过渡 grandfather**，后段（851 词条迁移）完成后移除；§双语i18n 双形态许可同步收窄。
-"""i18n v2 —— 机制与词表分离（数据驱动，蓝本 local-speak2text/i18n.py）。
+# TEMPLATE-MODULE: i18n | TEMPLATE-VER: 2.3.1
+"""i18n｜数据驱动的轻量中英双语模块。
 
-代码只管机制（回退/格式化/持久化/探测）；词条是**数据**：工具根目录
-`locales/zh.json` + `locales/en.json`（扁平 KV，utf-8）。工具加词条只改 JSON，
-本文件与模板永远归一化一致。zh 键为基准，en 缺失回退 zh，
-永不 KeyError。内置最小兜底表：locales 缺失时机制仍可用。
+代码只负责语言探测、词表加载、缺失回退与格式化；词条存放在工具根目录的
+`locales/zh.json` 与 `locales/en.json`（扁平键值表，UTF-8）。
+查询回退顺序：当前语言表 → 中文基准表 `TABLES["zh"]` → 内置兜底表 `_BUILTIN_ZH` → 原始 key，
+保证任何缺失都不抛出 KeyError。
 
-2.1.0：locales 目录解析内置 + 模块导入即自动加载——工具侧零样板，import 即得词条。
-目录解析用**向上查找回退**（平铺与 src/modules 布局都命中），打包态回退 _MEIPASS。
-2.2.0：`LANG` 从"模块级标量 + `global` 重绑"改为 `_STATE` 容器 + `__getattr__` **只读派生**
-（与 `update_helper` 1.4.0 同一手法）。2.1.1 只做到"门面委派对了"，里层仍是**脆形态**——
-no-global-rebind 把四工具全命中正说明它是模板层面的形态问题。
-
-2.1.1：语言状态改由**访问器** `current_lang()` 暴露（`LANG` 降为内部实现）。
-原因：包 `__init__.py` 若 `from .i18n import *`，会把 `LANG` 拷成**静态副本**，
-于是 `i18n.init('en')` 之后从包读到仍是 'zh'，而 `t()` 已切到英文——读到过期语言
-的调用点（如菜单签名计算）会判定"无需重建"，出现"通知是英文、菜单还是中文"。
-消费方请读 `current_lang()`；`LANG` 仅保留兼容，勿在外部读取/写入。
+语言状态保存在 `_STATE` 字典，推荐通过 `current_lang()` 读取；`LANG` 仅作为只读派生兼容属性。
 """
 import json
 import os
@@ -78,8 +64,16 @@ def current_lang():
     return _STATE["lang"]
 
 def t(key, *args, **kwargs):
-    """取词。支持 %s 与 {name} 两种填充。"""
-    text = TABLES.get(_STATE["lang"], {}).get(key) or _BUILTIN_ZH.get(key) or key
+    """取词并支持 `%` 与 `{name}` 两种格式化。
+
+    回退顺序：当前语言词表 → 中文基准词表 `TABLES["zh"]` → 内置兜底表 `_BUILTIN_ZH` → 原始 key。
+    """
+    text = (
+        TABLES.get(_STATE["lang"], {}).get(key)
+        or TABLES.get("zh", {}).get(key)
+        or _BUILTIN_ZH.get(key)
+        or key
+    )
     if args and "%" in text:
         text = text % args
     if kwargs:

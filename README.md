@@ -45,43 +45,45 @@ VERSION = "1.0.0"
 
 ## 仓库内容
 
-- **代码**：13 个公共模块（位于仓库根）+ 2 个模板自有件（[baseline](baseline/README.md) 仓库基线规范、
-  [build_release](build_release/README.md) 构建脚手架，内含 `version_file.py` 版本元数据写入器）+ 各模块 README。
-- **验收**：[ota_test/](ota_test/README.md) —— 模板自带的本地 OTA 验收测试（无网络/无真应用）；
+- **代码**：15 个公共模块（位于仓库根）+ 2 个模板自有件（[baseline](baseline/README.md) 仓库基线规范、
+  [build_release](build_release/README.md) 构建与发版脚手架，内含 `version_file.py` 版本元数据写入器）+ 各模块 README。
+- **验收**：[ota_test/](ota_test/README.md) —— 模板自带的本地 OTA 验收测试（无网络、无真实应用）；
   工具仓构建与 CI 直接调用。
 - **规范**：[docs/README.md](docs/README.md)（公共规范 + 工具类型规范索引）+ 本 README + [CHANGELOG.md](CHANGELOG.md)。旧版综合规范保留在 [docs/归档/](docs/归档/)。
-- **检查**：[sync_check.py](sync_check.py)（借条检查）。
+- **检查**：[sync_check.py](sync_check.py)（submodule 借条与临时校验封装一致性检查）+ [repo_gate.py](repo_gate.py)（工具仓只读工程合规校验）。
 
 ## 模块索引
 
 | 模块 | 能力 |
 |---|---|
-| [appconfig](appconfig/README.md) | 参数区（参数卡机制：出厂默认值 + `app_params` 覆盖） |
-| [paths](paths/README.md) | 数据区 / 播种 / 稳定位 / 数据根重定向 |
-| [autostart](autostart/README.md) | 自启三件套（Run 键名参数化） |
-| [update_helper](update_helper/README.md) | 在线更新三段式（查→下→换，含 marker 语义；包根按内容解析、路径不带版本号） |
-| [update_ui](update_ui/README.md) | 统一更新交互（下载进度弹窗 → 完成 → 立即更新 / 稍后更新） |
+| [appconfig](appconfig/README.md) | 参数区（参数卡机制：出厂默认值 + `app_params` 覆盖，含 `AUTOSTART_TARGET`） |
+| [paths](paths/README.md) | 数据区 / 播种 / 日志目录迁移 / 稳定安装位 / 数据根重定向 / exe 防删句柄 |
+| [config_kit](config_kit/README.md) | 线程安全原子 JSON 配置读写（UTF-8 无 BOM、保活未知键、敏感键写入阻断） |
+| [temp_kit](temp_kit/README.md) | 按工具隔离的临时目录四层清理与单件崩溃日志轮转（精确释放目录内日志句柄） |
+| [autostart](autostart/README.md) | 开机自启三件套（支持 `AUTOSTART_KEY` 与 `stable`/`runtime` 路径策略透传） |
+| [update_helper](update_helper/README.md) | 在线更新三段式（查→下→换，含 Zip Slip 校验、快照失败中止、防重入锁与多语言提示） |
+| [update_ui](update_ui/README.md) | 统一更新交互（检查消息编排 + 下载进度弹窗 → 立即更新 / 稍后更新） |
 | [mcp_kit](mcp_kit/README.md) | 模型上下文协议服务公共层（协议循环 + 生成器 + 薄适配） |
-| [i18n](i18n/README.md) | 轻量中英双表 |
-| [icons](icons/README.md) | 代码生成双 ico |
-| [tray_kit](tray_kit/README.md) | 单实例 / `--quit` / token 掩码 / 签名重画 / 三循环 |
-| [tray_icons](tray_icons/README.md) | 托盘状态贴图运行时加载 |
-| [log_kit](log_kit/README.md) | 滚动日志 1MB×3 + 打开日志目录 |
-| [service_link](service_link/README.md) | 服务唯一性 / 接入 / 有界清理（状态机） |
-| [tunnel_kit](tunnel_kit/README.md) | ssh 反向隧道统一（三层探测 / 退避自愈 / OWNED-only 停止） |
-| [baseline](baseline/README.md) | 仓库基线件规范（双语 README / CHANGELOG / LICENSE / .gitignore） |
-| [build_release](build_release/README.md) | 门禁构建 + tag 发版链 |
+| [i18n](i18n/README.md) | 轻量中英双表（数据驱动、`zh` 基准表回退） |
+| [icons](icons/README.md) | 构建期双 `.ico` 与分层状态帧生成 |
+| [tray_kit](tray_kit/README.md) | 单实例互斥体 / `show.request` 静默移交 / `--quit` / 令牌掩码 / 线程安全签名重画 / 退出确认 |
+| [tray_icons](tray_icons/README.md) | 托盘状态贴图运行时线程安全加载（按 DPI 选档与外置目录覆盖） |
+| [log_kit](log_kit/README.md) | 滚动日志 1 MB × 3（fail-safe 退化 + 打开日志目录） |
+| [service_link](service_link/README.md) | 线程安全服务所有权状态机（唯一性、收养恢复、防抖与有界清理） |
+| [tunnel_kit](tunnel_kit/README.md) | SSH 反向隧道统一管理（真实命令行收养探测、退避自愈、OWNED 有界停止） |
+| [baseline](baseline/README.md) | 仓库基线件规范（双语 README / CHANGELOG / LICENSE / `.gitignore`） |
+| [build_release](build_release/README.md) | 构建脚本、发版脚本与 GitHub Actions 工作流脚手架 |
 
-## 一致性检查（sync_check）
+## 一致性检查（sync_check 与 repo_gate）
 
-`sync_check.py` 对每个工具仓的 `src/template` 借条做两条检查（构建门禁的一个闸）：
-
-- **指针落后**（黄，不阻断）：借条钉住的 commit 落后于本库最新 ⇒ `[LAG]`，跟不跟由人定。
-- **私改**（红，阻断）：借条工作树有未提交改动 `[LOCAL-MOD]`；或借条 HEAD ≠ 记录 gitlink
-  （静默移指针）`[POINTER-MOVED]`。
+1. `sync_check.py` 对每个工具仓的 `src/template` 借条做两条检查：
+   - **指针落后**（黄，不阻断）：借条钉住的 commit 落后于本库最新 ⇒ `[LAG]`，是否升级按需决策；
+   - **私改**（红，阻断）：借条工作树有未提交改动 `[LOCAL-MOD]`，或借条 HEAD 与记录 gitlink 不一致 `[POINTER-MOVED]`。
+2. `repo_gate.py` 对工具仓执行 6 项只读工程合规校验（CI 测试全覆盖、git 追踪卫生、版本与文档同步、双语词表齐平与混排空格、`.bat` 字节卫生与全路径命令、`tests/_cleanup.py` 跨仓一致）。
 
 ```bash
 python sync_check.py --roots <工具仓名>   # 或不带 --roots，查与本库同级的全部工具仓
+python repo_gate.py --roots <工具仓名>    # 只读工程合规校验
 ```
 
 ## 工程规范

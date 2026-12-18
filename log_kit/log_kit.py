@@ -1,31 +1,18 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: log_kit | TEMPLATE-VER: 1.0.5
-# 1.0.5：日志初始化彻底 fail-safe：目录创建/滚动/普通文件处理器全部失败时退化为
-#   NullHandler，并把原因记入 LAST_INIT_ERROR；`open_log_dir` 同样吞异常。
-#   此前「滚动失败→FileHandler」的回退在文件被占用时两者都失败，异常会逃到模块导入，
-#   直接崩掉助手启动（2026-10-19 用户实测；工具侧已各自兜底，本版把承诺落到模板层）。
-# 1.0.4：模块互引改双式导入（try modules. / except template.）；收尾步统一。
-# 1.0.3：`log` 改 **print 形态**（`def log(*parts)`，空格拼接 `str(part)`）。
-#   根因是**契约冲突**：`update_helper`（同批派发件）里 7 处按 print 形态调用
-#   （`log("downloading", stem)` / `log("update staged:", a, "->", b, "(bat %s)" % s)`），
-#   而这里给的是单参闭包 → 传进来的那一刻就在**每条真路径上** TypeError
-#   （L407 每次下载 / L257 每次拉起替换脚本 / L390 有失败 marker 时）。
-#   为什么以前没炸：dsh/ocx 各自在工具侧写了 `def log(*parts)` 兜住（且都留了
-#   "模板 log_kit 待统一"的注释）；l-s2t 的包装更窄（`def log(message)`），
-#   **却照样 `log=log` 交给了模板件** → 真缺陷（已实测：传进 launch_pending_cmd /
-#   pop_failed_update_note 时，模板件 L257 / L390 直接 TypeError）。
-#   **冲突被三份互不相同的本地包装分别盖住 / 藏住**，模板层面于是长期保持
-#   "两个派发件说不同的话"。统一到 print 形态：与 `update_helper` / `tray_kit` 的
-#   调用形态一致，也与 `print` 直觉一致；工具侧的本地包装可以退化成直接转发或删除。
-"""log_kit｜运行日志：RotatingFileHandler 单文件 1MB、保留 3 个滚存（总量 ~4MB 封顶）。
+# TEMPLATE-MODULE: log_kit | TEMPLATE-VER: 1.0.6
+"""log_kit｜运行日志组件：RotatingFileHandler 单文件 1 MB、保留 3 个滚存（总量约 4 MB 封顶）。
 
-参数与 reme-helper 的日志方案一致（house 标准）：日志跟数据区走
-%LOCALAPPDATA%\\<工具名>\\log\\，托盘「打开日志目录」一键到达。
-任何日志失败都静默——日志永远不能把主流程弄死。
+日志随用户数据区存放在 `%LOCALAPPDATA%\\<APP_ID>\\logs\\`，托盘菜单提供「打开日志目录」直达。
+初始化与写入全部采用 fail-safe 策略：任何目录不可建或文件占用异常均退化为 `NullHandler`
+并将原因记录在 `LAST_INIT_ERROR`，绝不阻断主流程。
 """
 import os
+from pathlib import Path
 
-from template.appconfig import APP_ID
+try:
+    from template.appconfig import APP_ID
+except ImportError:
+    from appconfig import APP_ID
 
 LOG_MAX_BYTES = 1 << 20      # 1 MB per file
 LOG_BACKUPS = 3              # <app>.log.1 ... .3
@@ -37,6 +24,7 @@ LAST_INIT_ERROR = ""
 
 def get_logger(log_dir):
     global _logger, LAST_INIT_ERROR
+    log_dir = Path(log_dir)
     if _logger is None:
         import logging
         from logging.handlers import RotatingFileHandler
@@ -75,12 +63,11 @@ def get_logger(log_dir):
     return _logger
 
 def make_logger(log_dir):
-    """返回 (log, open_log_dir) 两个闭包；工具初始化时调用一次。
+    """返回 `(log, open_log_dir)` 两个闭包，工具初始化时调用一次。
 
-    `log` 是 **print 形态**：接受任意个位置参数，用空格拼接（1.0.3 起的稳定承诺）。
-    `update_helper` / `tray_kit` 都按这个形态调用；log-accepts-varargs 会机械检查工具传给模板件的
-    日志函数能否接受可变参数。
+    `log(*parts)` 采用 print 可变参形态（空格拼接），与 `update_helper` / `tray_kit` 保持一致。
     """
+    log_dir = Path(log_dir)
     logger = get_logger(log_dir)
 
     def log(*parts):

@@ -3,7 +3,7 @@
 """Generate a standalone model context protocol server from the template.
 
 Examples:
-  python apply.py --target H:/work/my-tool/mcp --tool-id my-tool --version 0.1.0
+  python apply.py --target ./out/my-tool-mcp --tool-id my-tool --version 0.1.0
   python apply.py --spec batch.json
 """
 from __future__ import annotations

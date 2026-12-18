@@ -1,31 +1,20 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: temp_kit | TEMPLATE-VER: 1.1.0
-# 1.1.0：崩溃日志兜底目录（%TEMP%\<APP_ID>\crash\）**显式排除在 sweep 之外**
-#        （新增 CRASH_DIR_NAME；不再依赖「crash 不符合标准命名」这一隐式事实）。
-# 1.0.0：软件临时目录标准件（每工具独立、系统临时目录子目录、四层清理）。
-"""temp_kit — 软件临时目录标准件（每工具独立，系统临时目录子目录）。
+# TEMPLATE-MODULE: temp_kit | TEMPLATE-VER: 1.2.0
+"""temp_kit｜软件临时目录与崩溃日志公共组件（按工具隔离，四层清理）。
 
-【路径】``%TEMP%\\<APP_ID>\\<场景>-<YYYYMMDD-HHMMSS>-<6位随机>\\``
-  —— 工具名即目录名，归属一眼可见；子目录带场景与时间戳，可辨用途。
+路径约定：
+  * 临时根目录：`%TEMP%\\<APP_ID>\\`（可通过 `<APP_ID 派生>_SCRATCH_DIR` 覆盖父目录）；
+  * 临时子目录：`%TEMP%\\<APP_ID>\\<场景>-<YYYYMMDD-HHMMSS>-<6位随机>\\`；
+  * 崩溃日志：首选 `<LOG_DIR>\\crash\\<场景>-<时间戳>-<随机>.log`，一件一文件、保留最近 10 份；
+    首选目录不可写时兜底到 `%TEMP%\\<APP_ID>\\crash\\` 并打印警告，兜底目录显式排除在清理和泄漏校验之外。
 
-【四层清理】（测试/构建/产品启动共用同一套）
-  ① 退出删：进程正常退出时显式删掉自己建的目录（``rmtree_cleanup``）；
-  ② 退出钩子：异常退出（未捕获异常 / ``sys.exit``）时由 ``atexit`` 兜一次；
-  ③ 保留 N=3：最多保留最近 3 个目录，超出的删（pytest 的工业做法）；
-  ④ 年龄上限 24h：超过 24 小时的目录强制删（兜住长期不跑的残留）。
-  ③④ 由 ``sweep()`` 执行，**产品启动时**和**跑测试前**各调一次。
+四层清理机制：
+  1. 退出删：正常退出时通过 `rmtree_cleanup()` 删除自建目录并回读确认；
+  2. 退出钩子：异常退出或 `sys.exit` 时通过 `atexit` 自动兜底回收本进程登记目录；
+  3. 保留上限：启动清扫 `sweep()` 最多保留最近 `KEEP_RECENT`（3）个标准命名目录；
+  4. 年龄上限：`sweep()` 清理超过 `MAX_AGE_SEC`（24 小时）的标准命名目录。
 
-【崩溃日志】``<LOG_DIR>\\crash\\<场景>-<时间戳>-<随机>.log``
-  —— 一件一文件，不追加进主日志；保留最近 10 份（对齐 Windows WER 的 DumpCount）。
-  首选 ``<LOG_DIR>\\crash\\``；**首选不可写时**（沙箱 / 受限终端 / 只读安装位）兜底到
-  ``%TEMP%\\<APP_ID>\\crash\\``（工具目录下，**不是** ``%TEMP%`` 根），并**打印警告**。
-  兜底目录**显式排除在 sweep 之外**（``CRASH_DIR_NAME``）——证据不能删。
-
-【update 暂存例外】更新暂存（``<APP_ID>-update-*``）**不参与** N=3 / 24h 计数，
-  由 ``update_helper.sweep_stale_update_dirs`` 按 >1h 规则单独处理——它可能跨很长时间
-  （下载 + 校验 + 解包），按 N=3 或 24h 删会破坏正在进行的更新。
-
-工具侧零配置继承：从参数卡 ``APP_ID`` 自动取工具名，不写路径、不写保留数、不写年龄上限。
+带有标记文件 `.temp-kit-staging` 的更新暂存目录不参与普通临时目录计数，由 `update_helper` 单独管理。
 """
 import atexit
 import logging
@@ -111,7 +100,7 @@ def temp_root():
 
     覆盖后临时根 = ``<该目录>\\<APP_ID>\\``（**工具名仍是目录名**，归属清晰不变）。
     """
-    base = os.environ.get(_scratch_env_name())
+    base = (os.environ.get(_scratch_env_name()) or "").strip()
     if base:
         return Path(base) / APP_ID
     return Path(tempfile.gettempdir()) / APP_ID
@@ -133,12 +122,11 @@ STAGING_MARKER = ".temp-kit-staging"
 
 
 def mark_staging(path):
-    """给 update 暂存目录打标记（门禁/sweep 据此识别）。
-
-    由 ``update_helper.download_and_prepare`` 在暂存目录上调用一次。
-    """
+    """给 update 暂存目录写入识别标记文件（目录不存在时自动创建）。"""
     try:
-        Path(path, STAGING_MARKER).write_text(
+        target = Path(path)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / STAGING_MARKER).write_text(
             "temp_kit update staging (managed by update_helper)\n", encoding="utf-8")
     except OSError:
         pass
@@ -176,30 +164,19 @@ def _gate_baseline_path():
 
 
 def gate_entries(warn=None):
-    """扫 `%TEMP%\\<APP_ID>\\` **内部**条目（收窄：只认工具目录本身）。
+    """扫描本工具临时根目录 `temp_root()`（默认 `%TEMP%\\<APP_ID>\\`，支持 `<APP_ID>_SCRATCH_DIR` 重定向）内的条目。
 
-    排除：
-    - update 暂存（**只认标记文件**，不可仿冒；名字前缀仅用于警告）；
-    - 崩溃日志兜底目录 ``crash``（``CRASH_DIR_NAME``）——它是「首选不可写时」的**证据**，
-      ``sweep`` 也显式豁免；门禁同样不把它当泄漏，否则「证据被门禁当成泄漏」自相矛盾。
-      存在时打印**警告**（提示兜底触发过），但不进判据、不报红。
-
-    ``warn``：警告回调（默认 print）。
-
-    **旧形态残留**（`%TEMP%\\<APP_ID>-*`，在 `%TEMP%` 根）**不在判据内**——它们由存量
-    一次性清理处理（见 ``legacy_entries()`` 的警告级观察与文档）。
+    排除项：
+    - 带有标记文件 `.temp-kit-staging` 的更新暂存目录；
+    - 崩溃日志兜底目录 `crash`（存在时打印警告但不计入泄漏）。
     """
     emit = warn if warn is not None else (lambda msg: print(msg, flush=True))
-    temp = Path(tempfile.gettempdir())
-    prefix = APP_ID
+    root = temp_root()
     out = set()
-    root = temp / prefix
     try:
         if root.is_dir():
             for p in root.iterdir():
                 if p.name == CRASH_DIR_NAME:
-                    # 崩溃日志兜底目录：证据，不是泄漏（sweep 也显式豁免）。
-                    # 打印警告提示「兜底触发过」，但不进判据。
                     emit("[GATE][WARN] %s exists (crash-log fallback was triggered; "
                          "evidence, not a leak)" % p.name)
                     continue
@@ -263,27 +240,44 @@ def scratch_dir(scene="scratch"):
     return path
 
 
-def _drop_log_handlers():
-    """放掉 RotatingFileHandler 占住的日志文件（Windows 下 Python 的 open 不带
-    FILE_SHARE_DELETE，被占住的目录删不掉）。"""
-    for name in list(logging.Logger.manager.loggerDict):
-        try:
-            lg = logging.getLogger(name)
-        except Exception:
-            continue
+def _path_is_under(file_path, directory) -> bool:
+    """判断文件路径是否位于指定目录之内（大小写规范化，兼容 Windows 盘符与符号链接）。"""
+    try:
+        target_dir = os.path.normcase(os.path.realpath(str(directory)))
+        candidate = os.path.normcase(os.path.realpath(str(file_path)))
+        return os.path.commonpath([target_dir, candidate]) == target_dir
+    except (OSError, ValueError):
+        return False
+
+
+def _drop_log_handlers(target_dir=None):
+    """仅关闭并移除 `baseFilename` 落在 `target_dir` 内的文件日志处理器。
+
+    不调用全局 `logging.shutdown()`，绝不摘除 `%LOCALAPPDATA%` 等外部目录的主应用日志处理器，
+    避免产品启动清扫或单测清理误伤正在运行的主日志流。
+    """
+    if target_dir is None:
+        return 0
+    closed = 0
+    loggers = [logging.root]
+    for obj in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(obj, logging.Logger):
+            loggers.append(obj)
+    for lg in loggers:
         for handle in lg.handlers[:]:
+            base_file = getattr(handle, "baseFilename", None)
+            if not base_file or not _path_is_under(base_file, target_dir):
+                continue
             try:
                 handle.close()
             except Exception:
                 pass
             try:
                 lg.removeHandler(handle)
+                closed += 1
             except Exception:
                 pass
-    try:
-        logging.shutdown()
-    except Exception:
-        pass
+    return closed
 
 
 def clear_readonly(path):
@@ -313,7 +307,7 @@ def rmtree_cleanup(path, tries=10, delay=0.2):
     path = str(path)
     for _ in range(max(1, tries)):
         clear_readonly(path)
-        _drop_log_handlers()
+        _drop_log_handlers(path)
         try:
             shutil.rmtree(path, ignore_errors=True)
         except Exception:
@@ -370,7 +364,8 @@ def sweep(max_age=MAX_AGE_SEC, keep=KEEP_RECENT, log=None):
         if index < keep and age < max_age:
             continue
         reason = "age>%ds" % max_age if age >= max_age else "beyond keep=%d" % keep
-        _drop_log_handlers()
+        clear_readonly(entry)
+        _drop_log_handlers(entry)
         try:
             shutil.rmtree(entry, ignore_errors=True)
         except Exception:
@@ -467,7 +462,11 @@ def write_crash_log(scene, text, directory=None, warn=None):
 
 def _rotate_crash_logs(directory, keep=CRASH_KEEP):
     try:
-        entries = sorted(directory.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        entries = sorted(
+            (p for p in directory.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
     except OSError:
         return
     for entry in entries[keep:]:

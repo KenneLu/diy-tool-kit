@@ -1,56 +1,55 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: paths | TEMPLATE-VER: 1.1.5
-# 1.1.5：模块互引改双式导入（try modules. / except template.）；收尾步统一。
-"""paths｜路径与数据区（蓝本 local-speak2text/paths.py）。
+# TEMPLATE-MODULE: paths | TEMPLATE-VER: 1.2.0
+"""paths｜路径与数据区。
 
-四个位置，职责分明：APP_DIR 程序本体；RUN_DIR 本次运行的包；USER_DATA_DIR 用户
-数据（config + log + update）；INSTALL_DIR 稳定安装位（自启指向，更新不变）。
-**数据根整体可被环境变量重定向**（教训）：测试/工具链必须用独立数据区，
-严禁与用户常驻实例共享 config/log/退出请求等任何落盘文件。
+四个目录职责分明：APP_DIR 程序本体；RUN_DIR 当前运行目录；
+USER_DATA_DIR 用户数据（配置、日志与更新暂存）；INSTALL_DIR 稳定安装位。
+数据根目录可通过 `<APP_ID 派生>_DATA_DIR` 环境变量整体重定向，
+配置文件可通过 `<APP_ID 派生>_CONFIG` 环境变量单独指定，
+用于测试与工具链实例与常驻实例完全隔离。
 
-1.1.2：dev 态锚定改为「向上查找 main.py 所在目录的上一级（仓库根）」——家族统一
-src/main.py + src/modules/ 布局后，本文件不再依赖自身所在深度。
-1.1.3：补 `<APP_ID 派生>_CONFIG` 环境变量（CONFIG_PATH 可被显式钉死）——兑现
-README 早已承诺的接口，消除「模板相对蓝本功能回退」（§4.1.5）。
-1.1.4：新增 **exe-delete-guard** `hold_no_delete()` / `hold_exe_delete_guard()`——活实例对自己的
-exe 持一个**不含 `FILE_SHARE_DELETE`** 的句柄，把"别删正在运行的实例目录"从**纪律**
-升级成**内核强制**（删除方大声失败 winerror 32，而不是静默掏空目录）。**必须由
-`main()` 在托盘/窗口创建之前调用**——晚一步，那一步的窗口期就没保护。
+`hold_exe_delete_guard()` 在启动早期对当前 exe 持有不含 `FILE_SHARE_DELETE`
+的内核句柄，使误删或改名运行中实例目录的操作立即失败而非静默掏空目录。
 """
 import os
 import shutil
 import sys
 from pathlib import Path
 
-from template.appconfig import APP_ID
+try:
+    from template.appconfig import APP_ID
+except ImportError:
+    from appconfig import APP_ID
+
+
+def _env_str(name: str) -> str:
+    """读取并去除环境变量首尾空白，纯空白视为未设置。"""
+    return (os.environ.get(name) or "").strip()
+
 
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
 else:
-    # dev 态：exe 旁语义 = 仓库根（出厂 config/模型/构建产物住根）；src/ 只放代码。
-    # 向上找 main.py 所在的 src/，再上一级 = 仓库根——与本模块所在深度无关。
+    # 开发态：向上定位 main.py 所在的 src/ 目录，其父级作为仓库根目录
     _here = Path(__file__).resolve()
     _src_dir = next((p for p in _here.parents if (p / "main.py").exists()), _here.parents[1])
     APP_DIR = _src_dir.parent
 RUN_DIR = APP_DIR
 
 _DATA_ROOT = Path(
-    os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share"
+    _env_str("LOCALAPPDATA") or _env_str("XDG_DATA_HOME") or Path.home() / ".local/share"
 )
-# 环境变量前缀：连字符转下划线（命名与版本/命名·环境变量派生，如 dsh-helper -> DSH_HELPER）
+# 环境变量前缀：连字符转下划线（如 dsh-helper -> DSH_HELPER）
 _ENV_PREFIX = APP_ID.upper().replace("-", "_")
-#整个数据根可重定向——测试实例设 <APP_ID 派生>_DATA_DIR 指向临时目录即可与生产完全隔离
-USER_DATA_DIR = Path(os.environ.get(f"{_ENV_PREFIX}_DATA_DIR") or _DATA_ROOT) / APP_ID
+_DATA_DIR_OVERRIDE = _env_str(f"{_ENV_PREFIX}_DATA_DIR")
+USER_DATA_DIR = Path(_DATA_DIR_OVERRIDE or _DATA_ROOT) / APP_ID
 
-# 1.1.3：配置文件位置可被 <APP_ID 派生>_CONFIG 显式钉死（测试/便携；l-s2t 蓝本同款语义）
-_CONFIG_OVERRIDE = os.environ.get(f"{_ENV_PREFIX}_CONFIG")
+_CONFIG_OVERRIDE = _env_str(f"{_ENV_PREFIX}_CONFIG")
 CONFIG_PATH = (Path(_CONFIG_OVERRIDE).expanduser() if _CONFIG_OVERRIDE
                else USER_DATA_DIR / "config.json")
-LEGACY_CONFIG_PATH = APP_DIR / "config.json"   # 旧位置（exe 旁），仅播种时读一次
+LEGACY_CONFIG_PATH = APP_DIR / "config.json"   # exe 同级出厂种子配置，仅首次播种时读取
 
 LOG_DIR = USER_DATA_DIR / "logs"
-UPDATE_DIR = USER_DATA_DIR / "update"
-UPDATE_PENDING = RUN_DIR / "update.pending.json"
 LOG_PATH = LOG_DIR / (APP_ID + ".log")
 UPDATE_DIR = USER_DATA_DIR / "update"
 
@@ -68,17 +67,29 @@ def ensure_user_dirs():
     USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
+def _unique_pre_logs_dst(new_dir: Path, entry: Path) -> Path:
+    """目标目录已有同名文件时，按 `.pre-logs`、`.pre-logs-2` 依次寻找空位，避免覆写或永久跳过。"""
+    dst = new_dir / f"{entry.stem}.pre-logs{entry.suffix}"
+    if not dst.exists():
+        return dst
+    index = 2
+    while True:
+        cand = new_dir / f"{entry.stem}.pre-logs-{index}{entry.suffix}"
+        if not cand.exists():
+            return cand
+        index += 1
+
+
 def migrate_log_dir(log=None):
-    """把旧 ``log\\`` 的历史日志迁移到 ``logs\\``（一次性、幂等、保持文件名与时间戳）。
+    """将旧 `log/` 中的历史日志迁移到 `logs/`（幂等、保持原文件名与时间戳）。
 
-    升级后工具只读写 ``logs\\``；旧 ``log\\`` 不再使用。规则：
+    规则：
+    * 直接移动文件以保留原时间戳；
+    * 目标已存在同名文件时不覆盖，依次改名为 `<name>.pre-logs<suffix>`、`<name>.pre-logs-2<suffix>` 等；
+    * 被活实例占用而无法移动的文件跳过留待下次，不阻断启动；
+    * 旧目录搬空后自动删除。
 
-    * **文件直接搬过去**（保持原文件名与时间戳）；
-    * 目标已存在同名文件**不覆盖**（避免把新写的日志盖掉）；
-    * 旧目录搬空后才删；有删不掉的（被占用等）就留着，**不拦启动**；
-    * 幂等：已迁移过的再跑一次不会重复搬。
-
-    ``log`` 为可选回调（传了才打印迁移结果）；默认静默（import 期跑，没有日志器）。
+    `log` 为可选日志回调，传入时记录迁移结果。
     """
     old = USER_DATA_DIR / "log"
     new = USER_DATA_DIR / "logs"
@@ -93,14 +104,11 @@ def migrate_log_dir(log=None):
     for entry in entries:
         dst = new / entry.name
         if dst.exists():
-            # 目标已有同名文件（新写的日志）：旧文件改名搬过去——**不丢历史、也不覆盖新日志**。
-            dst = new / ("%s.pre-logs%s" % (entry.stem, entry.suffix))
-            if dst.exists():
-                continue
+            dst = _unique_pre_logs_dst(new, entry)
         try:
             shutil.move(str(entry), str(dst))
             moved += 1
-        except OSError as exc:  # 被占用（活实例的日志句柄）→ 留着，下次再搬
+        except OSError as exc:
             if log is not None:
                 log(f"log dir migrate skipped {entry.name}: {exc}")
     try:
@@ -155,18 +163,13 @@ def hold_no_delete(path):
         return None
 
 def hold_exe_delete_guard(log=print):
-    """启动早期调用一次：让**本实例的 exe** 在被删除/改名时由内核拒绝（exe-delete-guard）。返回是否持有。
+    """启动早期调用一次：对本实例 exe 持不含 `FILE_SHARE_DELETE` 的内核句柄，防止运行目录被删除或改名。返回是否持有。
 
-    **硬要求**：
-      * **进程启动早期调用，且在托盘/窗口创建之前**——晚了就等于没保护（窗口期仍可被删）；
-      * 句柄**持有到进程结束**（故意不 `close`：寿命就是进程寿命，不需要 `finally`）；
-      * **失败必须放行**（D3.2）：拿不到句柄只记一行日志，绝不拦住启动；
-      * **dev 态（未冻结）不取**：那时"本实例"是 `python.exe`，保护它没有意义，
-        反而会让开发机的 Python 升级莫名失败。
-
-    ⚠️ 与"在目录里放 in-use 标记"的分工：**标记只能当检测，不能当防护**——标记就在被盲删的
-    那个目录**内部**，盲删会连它一起删掉。防护只能来自目录**之外**的东西（本句柄，或一个
-    不看目录内容的删除守卫）。
+    约束：
+      * 在进程启动早期、托盘或窗口创建之前调用；
+      * 句柄持有到进程结束（不主动关闭）；
+      * 获取失败只记录日志并放行，不阻断启动；
+      * 非冻结开发态自动跳过（避免锁定解释器 `python.exe`）。
     """
     global _NO_DELETE_HANDLE
     if _NO_DELETE_HANDLE is not None:
@@ -176,23 +179,7 @@ def hold_exe_delete_guard(log=print):
         return False
     h = hold_no_delete(sys.executable)
     if h is None:
-        log("exe delete-guard: cannot take a handle - continuing WITHOUT it (D3.2 fail-open)")
+        log("exe delete-guard: cannot take a handle - continuing WITHOUT it (fail-open)")
         return False
     _NO_DELETE_HANDLE = h
     return True
-
-def process_pending_update():
-    """（可选，update_helper 配套）启动兜底：处理上次会话退出时未完成的更新镜像任务。"""
-    if not UPDATE_PENDING.exists():
-        return False
-    try:
-        import json
-        info = json.loads(UPDATE_PENDING.read_text(encoding="utf-8"))
-        staged, target = Path(info["staged"]), Path(info["target"])
-        if staged.is_dir() and target.is_dir():
-            os.system(f'robocopy "{staged}" "{target}" /MIR /R:1 /W:1 /NFL /NDL /NP >nul')
-        UPDATE_PENDING.unlink(missing_ok=True)
-        shutil.rmtree(UPDATE_DIR, ignore_errors=True)
-        return True
-    except Exception:
-        return False

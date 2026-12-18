@@ -1,35 +1,18 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: tray_kit | TEMPLATE-VER: 2.3.0
-"""tray_kit｜托盘机制件：单实例互斥体、退出请求文件 + 监视循环、面板地址行掩码、菜单签名重画（含 menu_is_open 探测器）、退出确认框（2.0.0）。
+# TEMPLATE-MODULE: tray_kit | TEMPLATE-VER: 2.4.0
+"""tray_kit｜托盘公共机制：单实例互斥体、重复启动静默移交、`--quit` 退出请求、
+令牌掩码、菜单占用探测与线程安全菜单签名重画、退出确认对话框。
 
-2.3.0：**menu_is_open 下沉**——MenuSignature 的配套探测器
-（GUI_INMENUMODE 遍历本进程线程 + 前台窗口 #32768 兜底）此前在四工具各内联
-约 40 行、近乎逐行重复，正本化进模板。调用方改为
-`MenuSignature(rebuild, menu_is_open=tray_kit.menu_is_open, …)`，各删约 40 行。
-
-2.2.0：**合法性判据单一化**——新增 `mutex_name_ok(name)`（纯字符串判定：非空字符串、
-以 Local 命名空间前缀起头、前缀之后不得再出现反斜杠），**守卫与探针共用同一段**
-（此前守卫不校验、探针只问内核，等于两份口径）；`single_instance_free` 同样接入。
-守卫遇非法名**放行**并记日志（D3.2），把"打红"交给构建期的探针（D3.3）。
-
-2.1.0：新增 **`mutex_name_is_valid(app_id, mutex_name=None)`** —— 冒烟用的**守卫覆盖探针**
-（名字合法性，不占锁、不弹窗）。来源：local-speak2text 内联版（其"守卫坏了 3 个月而构建全绿"
-的根因修复），按 D3.1 提升为公共件，让四工具一次性解决 smoke-no-bypass-startup。
-
-2.0.2：`confirm_quit_dialog` / `warn_duplicate_instance` 的用户可见文案参数化
-（中文为默认值，向后兼容），满足 「词表覆盖全部用户可见文案」；
-`checkbox_text` 为空/None 时不再渲染空勾选框。
-
-蓝本：reme-helper（三循环/签名重画/退出纪律）与
-local-speak2text（单实例/退出请求文件）。纯函数库：不依赖具体工具，导入即用。
-设置窗口/主题等大件属二期预留，不在此文件。
+纯标准库函数库，不依赖具体工具配置。
 """
 import ctypes
 import os
 import re
 import threading
 from ctypes import wintypes
+from pathlib import Path
 
+ERROR_ACCESS_DENIED = 5
 ERROR_ALREADY_EXISTS = 183
 _MUTEX_HANDLE = None
 
@@ -59,8 +42,7 @@ def acquire_single_instance(app_id, mutex_name=None, log=print):
         return True
     name = _derive_mutex_name(app_id, mutex_name)
     if not mutex_name_ok(name):
-        # 非法名是编程错误，但在用户机器上"打不开"比"少一层保护"严重得多 ⇒ 放行（D3.2）。
-        # 构建期由 --smoke 的探针把它打红（D3.3），不靠运行时兜。
+        # 名字非法属于编程错误，但运行期放行避免工具彻底无法启动，由构建冒烟探针拦截
         log(f"single-instance guard: illegal mutex name {name!r}; continuing WITHOUT the guard")
         return True
     try:
@@ -102,39 +84,27 @@ def single_instance_free(mutex_name):
     return not already
 
 def mutex_name_is_valid(app_id, mutex_name=None):
-    """探针：这个名字**形状合法且内核收得下**（`--smoke` 的守卫覆盖用）。返回 True/False。
+    """探针：检查互斥体名形状合法且 Windows 内核接受（供 `--smoke` 使用，不占锁不弹窗）。
 
-    两步，与守卫**同源**：
-      ① `mutex_name_ok()` —— 纯字符串判据，守卫用的是同一段（不写两份规则）；
-      ② 内核探测 —— `CreateMutexW` 后立刻 `CloseHandle`：**不占锁、不弹窗**。
-
-    与 `single_instance_free()` 的区别（两者都不持有锁，问的问题不同）：
-      * `single_instance_free` 问"此刻别处有没有实例在跑"——用户常驻实例在跑时它是 False，
-        拿它做冒烟断言会**假红**；
-      * 本函数问"**这个名字能成立吗**"——`ERROR_ALREADY_EXISTS` **也算合法**（名字被占用
-        恰恰证明内核接受了它），故与"有没有实例在跑"无关。
-
-    为什么冒烟要用探针而不是真跑守卫（D3.3）：真跑守卫遇到用户常驻实例会走"重复启动"
-    分支 → `warn_duplicate_instance()` 弹**模态**对话框 → **无人值守的构建被挂死**
-    （比失败更糟：CI 卡住而不是变红）。而冒烟真正要打的故障是**名字非法**（单实例·互斥体名合法）。
-
-    失败方向与守卫一致：非 Windows 或内核不可用 ⇒ **放行**（宁可漏判，不可把工具判死）。
+    `ERROR_ALREADY_EXISTS`（183）与 `ERROR_ACCESS_DENIED`（5，互斥体已被更高完整性级别的
+    常驻实例持有）均证明内核已认可该名称，判定为合法；非 Windows 或内核调用异常时放行。
     """
     if os.name != "nt":
         return True
     name = _derive_mutex_name(app_id, mutex_name)
     if not mutex_name_ok(name):
-        return False       # 形状非法 ⇒ 不必问内核，直接判不合法
+        return False
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
         k32.CreateMutexW.restype = wintypes.HANDLE
-        ctypes.set_last_error(0)   # 防上一次的 183 被误读（l-s2t 实测教训）
+        ctypes.set_last_error(0)
         handle = k32.CreateMutexW(None, False, name)
         err = ctypes.get_last_error()
         if handle:
-            k32.CloseHandle(handle)  # 只探测，不持有
-        return bool(handle) and err in (0, ERROR_ALREADY_EXISTS)
+            k32.CloseHandle(handle)
+            return err in (0, ERROR_ALREADY_EXISTS)
+        return err == ERROR_ACCESS_DENIED
     except Exception:
         return True
 
@@ -239,28 +209,78 @@ def warn_duplicate_instance(app_name, hint="请看任务栏右下角通知区域
         pass
 
 def make_quit_request_path(user_data_dir):
-    """--quit 的请求文件：`<app> --quit` 写它，运行中的实例由 quit_watch_loop 消费。
-
-    ⚠ 纪律：测试与工具链实例必须用重定向后的独立数据区，
-    否则会把用户的常驻实例一起退出。
-    """
-    return user_data_dir / "quit.request"
+    """`--quit` 的退出请求文件路径（测试实例须使用重定向后的独立数据区）。"""
+    return Path(user_data_dir) / "quit.request"
 
 def quit_watch_loop(stop_event, quit_request_path, on_quit, log=print, beat=1.0):
-    """1 秒拍监视退出请求文件；发现即删除并回调 on_quit（走与托盘退出同一条清理路径）。"""
-    import time
-
+    """按固定节拍监视退出请求文件；发现后先删除再回调 `on_quit`。"""
+    path = Path(quit_request_path)
     while not stop_event.wait(beat):
         try:
-            if not quit_request_path.exists():
+            if not path.exists():
                 continue
-            quit_request_path.unlink()
+            path.unlink()
         except OSError as exc:
             log(f"quit request unreadable: {exc}")
             continue
         log("quit requested via --quit")
         on_quit()
         return
+
+def make_show_request_path(user_data_dir):
+    """重复启动静默移交请求文件路径（`<user_data_dir>/show.request`）。"""
+    return Path(user_data_dir) / "show.request"
+
+def request_show_existing(user_data_dir, payload="", log=print) -> bool:
+    """由第二实例写入 `show.request`，通知常驻主实例前置窗口或弹出托盘提示。
+
+    写入失败只记日志不抛异常，避免阻断第二实例静默退出。
+    """
+    path = make_show_request_path(user_data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = str(payload) if payload else f"pid={os.getpid()}\n"
+        path.write_text(content, encoding="utf-8")
+        return True
+    except OSError as exc:
+        log(f"show request write failed: {exc}")
+        return False
+
+def clear_stale_show_request(user_data_dir, log=print) -> bool:
+    """主实例拿到单实例互斥体后清理上次异常退出遗留的陈旧 `show.request`。"""
+    path = make_show_request_path(user_data_dir)
+    try:
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
+    except OSError as exc:
+        log(f"stale show request cleanup failed: {exc}")
+        return False
+
+def consume_show_request(show_request_path, on_show, log=print) -> bool:
+    """单次检查并消费 `show.request`：先删文件再调用 `on_show()`，异常不中断轮询。"""
+    path = Path(show_request_path)
+    try:
+        if not path.exists():
+            return False
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        log(f"show request unreadable: {exc}")
+        return False
+    try:
+        on_show()
+    except Exception as exc:  # noqa: BLE001
+        log(f"show request handler failed: {exc}")
+    return True
+
+def show_watch_loop(stop_event, show_request_path, on_show, log=print, beat=1.0):
+    """按固定节拍轮询消费重复启动移交请求，直到 `stop_event` 置位。"""
+    path = Path(show_request_path)
+    while not stop_event.wait(beat):
+        consume_show_request(path, on_show, log=log)
 
 def mask_token(url, keep="••••••"):
     """菜单展示用 token 全掩码——知道有 token 但看不到内容；完整地址走「复制面板地址」。"""
@@ -317,36 +337,42 @@ def menu_is_open():
         return False
 
 class MenuSignature:
-    """签名重画：把「会显示出来的状态」提成一个 tuple，只有签名变了才重建菜单句柄，
-    菜单开着时推迟（menu_is_open 回调返回 True 时），根治右键菜单开着突然失焦。
-    用法：每拍把各项状态喂给 signature()；与上次不同且菜单未开时调 rebuild()。
-    menu_is_open 回调直接用本模块的 `menu_is_open()`（2.3.0 起配套下沉，勿再内联）。"""
+    """线程安全的托盘菜单签名重画器。
+
+    将菜单可见状态提炼为签名元组：仅当签名变化且当前无弹出菜单展开时触发 `rebuild()`；
+    菜单展开期间标记为待补画，由定时刷新循环调用 `flush_deferred()` 补画。
+    内部用 `threading.RLock` 保护状态对比，锁外执行 `rebuild()` 防止回调重入死锁。
+    """
 
     def __init__(self, rebuild, menu_is_open=lambda: False, log=print):
         self.rebuild = rebuild
         self.menu_is_open = menu_is_open
         self.log = log
+        self._lock = threading.RLock()
         self._last = None
         self._dirty = False
 
     def update(self, signature):
-        if signature == self._last:
-            return
-        self._last = signature
-        if self.menu_is_open():
-            self._dirty = True   # 菜单开着：推迟，由 1.5s 补画拍补上
-            return
-        self._dirty = False
+        with self._lock:
+            if signature == self._last:
+                return
+            self._last = signature
+            if self.menu_is_open():
+                self._dirty = True
+                return
+            self._dirty = False
         try:
             self.rebuild()
         except Exception as exc:
             self.log(f"menu rebuild failed: {exc}")
 
     def flush_deferred(self):
-        """menu_refresh_loop（1.5s 拍）调用：菜单关掉后补上被推迟的重画。"""
-        if self._dirty and not self.menu_is_open():
+        """菜单关闭后补上被推迟的重画。"""
+        with self._lock:
+            if not self._dirty or self.menu_is_open():
+                return
             self._dirty = False
-            try:
-                self.rebuild()
-            except Exception as exc:
-                self.log(f"deferred menu rebuild failed: {exc}")
+        try:
+            self.rebuild()
+        except Exception as exc:
+            self.log(f"deferred menu rebuild failed: {exc}")

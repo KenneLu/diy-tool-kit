@@ -41,6 +41,7 @@ if _card is not None:
 | `REPO_OWNER` / `REPO_NAME` | str | 更新器需要 | GitHub `owner/repo`，update_helper 消费 |
 | `EXE_NAME` | str | 更新器需要 | 打包产物 exe 名。**不带版本号**（自启注册表存完整路径） |
 | `AUTOSTART_KEY` | str | 可选 | 开机自启 HKCU Run 键名。**默认 = `APP_NAME`**（动态跟随）；参数卡显式给则用之 |
+| `AUTOSTART_TARGET` | str | 可选 | 开机自启路径模式：`"stable"`（优先指向 `INSTALL_EXE`）或 `"runtime"`（指向当前运行中的可执行文件）；默认 `"stable"` |
 | `ICON_DRAW(size)` | callable | 二选一 | 图标绘制函数：**单参** size → `PIL.Image`（icons 以 `ICON_DRAW(256)` 调用） |
 | `ICON_ASSET` | str \| None | 二选一 | 手工 png 路径；非 None 时**优先于** `ICON_DRAW`。与 `ICON_DRAW` 至少给一个 |
 | `ICON_STATE_ARTISTS` | dict \| None | 可选 | 状态绘制器表 `[状态名 → callable(base256) -> Image256]`。默认 `None`，icons 消费 |

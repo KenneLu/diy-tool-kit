@@ -185,6 +185,15 @@ def full_chain_case(root: Path, app_id: str, exe_name: str) -> None:
         backup = data / "_backup"
         check("previous build rotated into _backup",
               (backup / exe_name).is_file() and (backup / "old.txt").is_file())
+        # 脚本拉起新进程后仍有 echo done 与 rmdir %WORK% 收尾步骤，短轮询避免毫秒级时序竞态
+        cleanup_deadline = time.time() + 5.0
+        while time.time() < cleanup_deadline:
+            log_ready = (data / "update.log").is_file() and "done" in (
+                data / "update.log"
+            ).read_text(encoding="utf-8", errors="replace")
+            if not staging.exists() and log_ready:
+                break
+            time.sleep(0.1)
         check("staging cleaned after success", not staging.exists())
         log_text = (data / "update.log").read_text(encoding="utf-8", errors="replace")
         check("update.log records done", "done" in log_text, log_text.replace("\r", " ").strip()[-160:])

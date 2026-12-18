@@ -1,43 +1,29 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: icons | TEMPLATE-VER: 2.1.0
-# 2.1.0：**构建工具化 + 状态帧生成**——新增 make_state_icons：
-#   工具经 appconfig 提供 ICON_STATE_ARTISTS（状态绘制器表，key=状态名，callable
-#   (base256)->Image256），构建期产 resources/icons/<state>/<size>.png 全套帧；
-#   运行时由 tray_icons 加载，包内零绘制代码。旧 make_icons（exe/taskbar
-#   ico）保留不变——exe 图标仍是单形态多帧 ico。
-# 2.0.1：模块互引改双式导入（try modules. / except template.）；收尾步统一。
-"""icons｜图标构建工具：构建期生成，仓库里不进二进制图标资源。
+# TEMPLATE-MODULE: icons | TEMPLATE-VER: 2.1.1
+"""icons｜图标构建工具：构建期生成双 .ico 与分层状态帧，仓库不提交二进制 .ico 产物。
 
-图形来源二选一（不变）：
-  ICON_DRAW(size)  -> PIL.Image   纯代码画（推荐；参考 l-s2t draw_mic）
-  ICON_ASSET       -> 相对仓库根的 png 路径（手工资产派生；参考 dsh，OVERRIDE 申报）
+图形来源二选一（由工具参数卡 `src/app_params.py` 提供）：
+  * `ICON_ASSET`：相对仓库根的手工 png 路径（非 None 时优先）；
+  * `ICON_DRAW(size)`：代码绘制函数，返回 `PIL.Image`。
 
 产出两类资产：
-  exe/taskbar ico（make_icons，2.0.0 语义不变）：
-    <APP_ID>.ico / <APP_ID>-taskbar.ico
-  **状态帧目录**（make_state_icons，2.1.0 新）：
-    resources/icons/<state>/<size>.png —— tray_icons 运行时按档加载（状态
-    角标 resize 会偏移，必须按档存帧）。状态集 = appconfig 的 ICON_STATE_ARTISTS
-    键集 + "default"（恒有，恒用 base 原图）。
-
-方案开关：A 指定现成图标 = ICON_ASSET 路线（资产直派生）；
-B 软件生成 = ICON_DRAW + ICON_STATE_ARTISTS 路线。两套并存，当前四工具均 B。
-
-build.bat 接入：GATE `python src\\modules\\icons\\icons.py` -> 状态帧落
-resources/icons/ -> PyInstaller `--icon taskbar.ico` + `--add-data resources` ->
-交付断言「全套状态资产在位 + ICON_STATES 键集 == 资产目录状态集」。
+  * `<APP_ID>.ico` 与 `<APP_ID>-taskbar.ico`（`make_icons`）；
+  * `resources/icons/<state>/<size>.png` 状态帧目录（`make_state_icons`，供 `tray_icons` 运行时加载）。
 """
 import os
 from pathlib import Path
 
 from PIL import Image
 
-from template.appconfig import APP_ID, ICON_DRAW, ICON_ASSET
-
 try:
+    from template.appconfig import APP_ID, ICON_DRAW, ICON_ASSET
     from template.appconfig import ICON_STATE_ARTISTS
-except ImportError:          # 旧参数件没有该键：单 default 形态（等价 2.0.x 行为）
-    ICON_STATE_ARTISTS = None
+except ImportError:
+    from appconfig import APP_ID, ICON_DRAW, ICON_ASSET
+    try:
+        from appconfig import ICON_STATE_ARTISTS
+    except ImportError:
+        ICON_STATE_ARTISTS = None
 
 TRAY_SIZES = (16, 24, 32, 48, 64, 256)
 # 100%~200% DPI 下外壳真实索取的像素档（reme-helper 同款清单）

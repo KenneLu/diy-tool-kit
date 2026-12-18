@@ -1,85 +1,38 @@
 # service_link —— 服务唯一性、接入与有界清理
 
-> 蓝本：reme-helper 的 `service_up / matching_reme_processes / SERVICE_PROCESS` 语义
-> （探测优先 + managed 区分）+ dsh-helper 的"接管已运行服务"设计；
-> 历史反例（已修）：opencodex-helper 早期用"退出签名击杀"关闭服务
-> ；现改为**勾选制、默认不勾**，退出不再主动击杀。
-
 ## 定位
 
-helper 类工具与它托管的服务之间的**所有权状态机**。回答三个问题：
-现在服务在吗（探测）？我能再起一个吗（唯一性守卫）？退出时我负责关掉谁（有界清理）？
+管理桌面助手与本地托管服务之间的线程安全所有权状态机，解决三个问题：服务当前是否在线、是否允许再次启动、以及停止时应负责关闭哪一个实例。
 
 ## 状态机
 
-```
-NONE ──探测到服务────▶ ADOPTED ──stop──▶ NONE
-NONE ──start()──────▶ STARTING ──launch 成功──▶ OWNED ──stop──▶ NONE
-                       └─launch 抛异常──▶ NONE（回滚，不留半启动态）
-OWNED ──进程已消失──▶ NONE（自然收敛）
+```text
+NONE ──探测健康────────▶ ADOPTED ──连续失败达阈值 / stop()──▶ NONE
+NONE ──start()────────▶ STARTING ──launch 成功──▶ OWNED ──stop() / 进程退出 / wait_ready 超时──▶ NONE
+                           └── launch 抛异常──▶ NONE（回滚）
 ```
 
-- **NONE**：探测不到服务 → `start()` 允许。
-- **STARTING**（0.2.0）：`start()` 先入此态再 launch；launch 抛异常回滚 NONE
-  （旧版失败会把状态机卡在半启动态，后续 start 被"already running"拒绝）。
-- **ADOPTED**：服务在，但不是本 helper 启动的（helper 打开前就在跑）→ 接入
-  pid 登记后固定；停止走优雅 API 优先、按 pid 兜底。
-- **OWNED**：本 helper 启动 → 持有句柄；停止按句柄终止整棵进程树。
-- 接入存续期间新出现的服务实例：**只登记为旁观者**（业务自由多开，如调试），
-  退出时永不清理。
+- **NONE**：未发现服务，允许调用 `start()`；
+- **STARTING**：`start()` 已发起但尚未完成；启动抛异常时自动回滚到 `NONE`；
+- **ADOPTED**：收养启动前已在运行的外部服务，登记固定 pid；探测连续失败达到 `fail_threshold` 或调用 `stop()` 后自动回到 `NONE`，避免状态卡死；
+- **OWNED**：由本助手启动并持有进程句柄；进程退出、`stop()` 或 `wait_ready()` 超时后回到 `NONE`；
+- **旁观者（`spectators`）**：存续期间发现的其他服务实例只登记不清理。
 
-## 对外接口（稳定承诺）
+## 对外接口
 
 | 成员 | 说明 |
 |---|---|
-| `refresh()` | 每轮健康检查调用；探测 + 状态自然收敛。返回 `(state, healthy)` |
-| `can_start()` / `start()` | 唯一性守卫：仅 `NONE` 态允许启动；`start` 先入 STARTING 再 launch，异常回滚 NONE。返回 `(ok, msg)` |
-| `wait_ready(timeout, abort_event=None, interval=0.5)` | 0.2.0：轮询 probe 至健康/超时/abort；就绪触发 on_ready。abort 立断且**不动进程** |
-| `ensure_running(timeout=60.0, …)` | 0.2.0：probe 命中→收养 ADOPTED；否则 start+wait_ready。「服务就绪后起隧道」的编排入口 |
-| `on_ready(callback)` | 0.2.0：就绪回调（异常不外抛）；tunnel_kit 的衔接点 |
-| `stop()` | 有界清理：只关接入实例（ADOPTED 优雅优先）；返回 `(ok, msg)` |
-| `state` | `none / starting / adopted / owned`——托盘状态行与菜单启停的禁用逻辑都从它派生 |
-| `spectators` | 发现但未接入的实例 pid（只登记，永不清理） |
+| `ServiceLink(*, probe, launch, terminate, graceful=None, adopt_pid=None, log=print, fail_threshold=1)` | 构造状态机；内部使用 `threading.RLock` 保障并发安全；`fail_threshold` 控制稳态连续失败防抖次数（默认 1） |
+| `refresh()` | 执行健康探测并按防抖阈值收敛状态，返回 `(state, effective_healthy)` |
+| `can_start()` / `start()` | 唯一性守卫：仅 `NONE` 状态允许启动，失败自动回滚 `NONE`，返回 `(ok, msg)` |
+| `wait_ready(timeout, abort_event=None, interval=0.5)` | 轮询 `probe()` 直至健康、超时或 `abort_event` 置位；就绪时触发 `on_ready` 回调；超时回滚状态与句柄到 `NONE`；`abort_event` 置位立即返回且不动进程 |
+| `ensure_running(timeout=60.0, abort_event=None, interval=0.5)` | 已健康则收养，否则启动并等待就绪 |
+| `on_ready(callback)` | 注册就绪回调（异常不外抛），用于衔接隧道启动等后续编排 |
+| `stop()` | 有界停止：ADOPTED 优先走 `graceful()`，失败按 pid 调 `terminate()`；OWNED 按句柄终止进程树；返回 `(ok, msg)` |
+| `note_spectators(pids)` | 登记未接入的旁观者实例 pid，永不清理 |
 
-## 采纳步骤（回调注入，模块零依赖）
+## 边界与注意事项
 
-1. 本模块经工具仓 `src/template` 借条自动落地；
-2. 注入四个回调：
-   - `probe`：规范端点健康探测（如 `GET /health_check`）；
-   - `launch`：启动服务进程（subprocess），返回句柄；
-   - `terminate`：按句柄/pid 终止进程树；
-   - `graceful`（可选）：服务优雅关闭 API（如 `POST /shutdown`）；
-   - `adopt_pid`（可选）：多个候选进程时选出规范端点的应答者；
-3. 托盘"启动"菜单 enabled 绑 `can_start()`，动作走 `start()`；
-4. 退出确认的"顺便关闭服务"勾选（持久化、默认不勾）→ 勾了才调 `stop()`；
-5. 停止动作对接管实例同样可用——`stop()` 内部已按 ADOPTED/OWNED 分流。
-
-## 边界与坑
-
-- **严禁全量签名击杀**：按命令行特征 psutil 扫全场会把业务自由多开的实例一起误杀
-  ；候选筛选只用于**选出一个**接入 pid；
-- 外部服务的日志落点可能不同——helper 的统计账本不要只依赖日志（reme-helper v1.2.3
-  教训：workspace 产物才是权威）；
-- `--quit`/外部退出导致 helper 被杀时无清理机会，服务越过托盘继续运行 = 预期行为
-  ，helper 重启后自动重新接入。
-
-## 0.2.0：启动编排三件 + 就绪钩子
-
-| API | 语义 |
-|---|---|
-| `start()` | 先入 STARTING 再 launch；launch 抛异常回滚 NONE（不留半启动态卡死状态机） |
-| `wait_ready(timeout, abort_event=None, interval=0.5)` | 轮询 probe 至健康/超时/abort。abort **立即**返回且不动进程（已 launch 的留 OWNED，由调用方处置） |
-| `ensure_running(timeout, ...)` | probe 命中→收养 ADOPTED；否则 start+wait_ready。「启动工具→拉服务→就绪后起隧道」的编排入口 |
-| `on_ready(callback)` | 就绪瞬间回调（异常不外抛）；tunnel_kit 的衔接点 |
-
-### abort_event 装配规约（shutdown 竞态，reme main.py:2826-2828 教训）
-
-**必须**把主程序的 STOP_EVENT 传给 `abort_event`：退出路径上等待必须比超时先断，
-否则用户看着托盘"卡住关不掉"。abort 只中断等待、不杀进程——退出链路本就整链收尾，
-服务归属 OWNED/ADOPTED 由既有 stop 语义处理。
-
-**适用边界（豁免条款）**：上条"必须"只约束**持有 STOP_EVENT、存在退出等待**的工具——
-无 STOP_EVENT 的 daemon-boot 编排（启动即交付、无常驻退出路径，如 boot 期一次性
-`ensure_running`）**不适用**本规约：`abort_event` 可不传（默认 `None`），等待上界由
-`timeout` 自身兜底；豁免只免"装配义务"，abort 语义本身不变（仍只断等待、不动进程，
-已 launch 的留 OWNED 由调用方处置）。
+- **禁止全量签名击杀**：进程扫描仅用于定位应答规范端点的唯一接入 pid，绝不按命令行批量清理其他实例；
+- **退出中断约定**：持有 `STOP_EVENT` 的常驻工具调用 `wait_ready()` 或 `ensure_running()` 时应传入 `abort_event=STOP_EVENT`，确保退出时立即结束等待；
+- **稳态防抖用法**：托管服务偶发健康接口超时可设置 `fail_threshold=3` 等阈值，避免单次抖动导致托盘闪烁或误判离线。

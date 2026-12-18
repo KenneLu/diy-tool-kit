@@ -1,40 +1,15 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: tunnel_kit | TEMPLATE-VER: 0.1.2
-# 0.1.2：alive() 的 probe 异常改 fail-open（蓝本语义对齐：探测跑不成
-#   ≠不健康，保持现态不触发重连；原 fail-closed 会把仪器故障当链路死亡）。
-# 0.1.1：build_reverse_args 加 remote_bind 可选——远端只听
-#   127.0.0.1 的收紧形态（reme 既有语义，模板化收编）。
-# 0.1.0：统一 ssh 隧道模块——以 opencodex-helper 现有件为底抽象。
-#   术语裁定（用户）：一律「ssh 目标」，不用「VM 目标」。
-#
-"""ssh 反向隧道统一件：启动/探测/自愈/有界停止。
+# TEMPLATE-MODULE: tunnel_kit | TEMPLATE-VER: 0.2.0
+"""tunnel_kit｜SSH 反向隧道统一管理组件：启动、三层探测、退避自愈与有界停止。
 
-蓝本：opencodex-helper 已验证的隧道段（幂等 start_target / probe_target /
-OWNED 句柄唯一认领），吸收 reme 的服务编排语义（service_link.on_ready 衔接）。
-
-## 三层探测（健康判定从便宜到贵）
-  ① 本机服务健康 —— 由 service_link 负责（本模块不重复实现；on_ready 后起隧道）
-  ② 隧道进程存活 —— proc.poll()（OWNED 句柄）或命令行特征扫描（收养态）
-  ③ 远端转发链路 —— 消费方注入的 probe（如经隧道打本机回环端点）
-
-## 自愈（全部参数可调，默认值即裁定值）
-  * 确认次数 N=3：连续 N 次探测失败才判死（防单次抖动触发重连）
-  * 退避 30s→10min：每次重连后失败确认的等待翻倍增长，封顶 10 分钟
-  * ssh 参数：ServerAliveInterval=30 / ServerAliveCountMax=3（半开连接内核级检测）
-    + ExitOnForwardFailure=yes（转发口被占即退，不僵尸）
-  * 新实例自动拉起：判死后由监控循环重连（ensure 语义）
-
-## 杀进程纪律（红线）
-  **只按 OWNED 句柄终止**；收养/扫描场景**只按命令行特征匹配**（本模块签名的
-  `-N -R <port>` 组合 + 目标 user@host），**严禁按进程名 "ssh" 统杀**——用户自有
-  ssh（如 SOCKS -D）与本家族隧道同名共存。
-
-## 认证
-  密钥型：系统 ssh.exe + 私钥（默认 ssh 代理链）。
-  密码型：消费方注入 auth 段（蓝本 ocx 的 plink 路线；本模块不内置 plink，
-  经 launch 注入命令行构造器）。
+核心机制：
+  * 三层健康探测：本机服务健康（由 `service_link` 负责）→ 隧道进程存活
+    （`OWNED` 查 `proc.poll()`，`ADOPTED` 扫描真实进程命令行特征）→ 远端转发链路探测；
+  * 退避自愈：连续 `confirm_n` 次失败确认断开，重连间隔按指数退避（默认 30s → 600s）；
+  * 进程停止边界：仅终止本对象启动的 `OWNED` 进程（`terminate()` → 等待 3 秒 → 超时 `kill()`），
+    不触碰收养态或用户自有 SSH 进程。
 """
-import shlex
+import os
 import subprocess
 import time
 
@@ -80,22 +55,74 @@ def _signature(target):
     """目标特征串（收养扫描/判重用）：-R 端口 + host。"""
     return (str(target["remote_port"]), str(target["host"]))
 
-class TunnelTarget:
-    """单个 ssh 目标的隧道生命周期（幂等 start / 三层探测 / 自愈确认计数）。
+def _powershell_exe_path() -> str:
+    """返回系统目录全路径 powershell.exe，不依赖外部 PATH。"""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return candidate if os.path.isfile(candidate) else "powershell.exe"
 
-    回调契约（消费方注入）：
-      probe()          -> bool   远端转发链路探测（③层；None=跳过该层）
-      spawn(args)      -> Popen  真正拉起（密钥型 ssh.exe / 密码型 plink 由这里定）
-      matches cmdline  -> bool   进程收养扫描谓词（命令行含本目标特征）
-      log(*a)          -> None
+
+def _iter_process_cmdlines():
+    """读取本机活动进程的真实命令行列表。
+
+    优先使用 `psutil.process_iter(['cmdline'])`；未安装 `psutil` 时通过全路径
+    PowerShell CIM 查询 `Win32_Process.CommandLine`。
+    """
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+
+    if psutil is not None:
+        cmdlines = []
+        for proc in psutil.process_iter(["cmdline"]):
+            try:
+                parts = proc.info.get("cmdline")
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            if not parts:
+                continue
+            cmdlines.append(" ".join(str(p) for p in parts))
+        return cmdlines
+
+    res = subprocess.run(
+        [
+            _powershell_exe_path(),
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { $_.CommandLine }",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"powershell CIM query failed rc={res.returncode}")
+    return [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+
+
+class TunnelTarget:
+    """单个 SSH 目标的隧道生命周期管理（幂等启动、三层探测、退避自愈、有界停止）。
+
+    回调契约（由调用方注入）：
+      probe()          -> bool   远端转发链路探测（None 表示跳过）
+      spawn(args)      -> Popen  拉起隧道进程（具体可执行与认证参数由调用方拼接）
+      matches(cmdline) -> bool   收养态命令行特征匹配谓词
+      remote_bind      -> str    可选远端监听绑定地址（如 "127.0.0.1"），透传给 `build_reverse_args`
+      log(*a)          -> None   日志回调
     """
 
-    def __init__(self, target, *, probe=None, spawn, matches=None, params=None, log=print):
+    def __init__(self, target, *, probe=None, spawn, matches=None, params=None,
+                 remote_bind=None, log=print):
         self.target = dict(target)
         self.probe_cb = probe
         self.spawn = spawn
         self.matches = matches or (lambda cmdline: False)
         self.params = dict(DEFAULTS, **(params or {}))
+        self.remote_bind = remote_bind
         self.log = log
         self.state = STATE_NONE
         self.proc = None            # OWNED 句柄
@@ -106,10 +133,10 @@ class TunnelTarget:
     # ---------- 探测 ----------
 
     def alive(self):
-        """②+③ 层探测：进程存活 + （有 probe 时）转发链路。返回 bool。"""
+        """检查隧道进程存活与远端转发链路状态，返回 bool。"""
         if self.state == STATE_OWNED and self.proc is not None:
             if self.proc.poll() is not None:
-                return False        # 进程已退（ExitOnForwardFailure 等原因）
+                return False
         elif self.state == STATE_ADOPTED:
             if not self._adopted_alive():
                 return False
@@ -117,52 +144,45 @@ class TunnelTarget:
             try:
                 return bool(self.probe_cb())
             except Exception as exc:  # noqa: BLE001
-                # fail-open（0.1.2 修复）：探测跑不成 ≠ 不健康——
-                # 保持现态、不触发重连；NONE 态本无链路可保，仍 False。
                 self.log(f"tunnel probe error (fail-open, keep {self.state}): {exc}")
                 return self.state in (STATE_OWNED, STATE_ADOPTED)
         return self.state in (STATE_OWNED, STATE_ADOPTED)
 
     def _adopted_alive(self):
-        """收养态进程存活：任务表扫描 + 命令行特征（消费方注入 matches）。"""
+        """收养态进程存活判定：读取真实进程命令行并交由 `matches(cmdline)` 判定。"""
         try:
-            out = subprocess.run(
-                ["tasklist", "/fo", "csv", "/nh"],
-                capture_output=True, text=True, timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            cmdlines = _iter_process_cmdlines()
         except Exception as exc:  # noqa: BLE001
-            self.log(f"tasklist scan failed (fail-open, skip heal): {exc}")
-            return True             # 扫描失败不触发重连（探测失败≠不健康的 fail-open 边界）
-        for line in out.splitlines():
-            if line and self.matches(line):
+            self.log(f"process cmdline scan failed (fail-open, skip heal): {exc}")
+            return True
+        for cmdline in cmdlines:
+            if cmdline and self.matches(cmdline):
                 return True
         return False
 
     # ---------- 生命周期 ----------
 
     def ensure(self):
-        """幂等：活着不动（OWNED/ADOPTED）；死了按退避重连。返回 (ok, msg)。"""
+        """幂等维持隧道：存活则复位计数与退避；连续失败达阈值后按退避重连。返回 `(ok, msg)`。"""
         if self.alive():
             self.fail_streak = 0
             self.backoff_s = self.params["backoff_start_s"]
             if self.state == STATE_NONE:
-                # 既有进程收养（扫描命中）
                 self.state = STATE_ADOPTED
                 return True, "adopted"
             return True, f"alive ({self.state})"
         self.fail_streak += 1
         if self.fail_streak < self.params["confirm_n"]:
             return False, f"unconfirmed ({self.fail_streak}/{self.params['confirm_n']})"
-        # 确认死亡 → 退避节流的重连
         now = time.monotonic()
-        if now - self.last_action < self.backoff_s:
+        if self.last_action > 0.0 and now - self.last_action < self.backoff_s:
             return False, f"backoff ({self.backoff_s:.0f}s since last start)"
         return self.start()
 
     def start(self):
-        """拉起隧道（OWNED）。参数进命令行（build_reverse_args）。"""
+        """拉起新的 `OWNED` 隧道进程，透传 `remote_bind` 与保活参数。"""
         self.stop_owned_only()
-        args = build_reverse_args(self.target, alive=self.params)
+        args = build_reverse_args(self.target, alive=self.params, remote_bind=self.remote_bind)
         try:
             self.proc = self.spawn(args)
         except Exception as exc:  # noqa: BLE001
@@ -177,11 +197,24 @@ class TunnelTarget:
         self.log(f"tunnel up: {self.target['host']} -R {self.target['remote_port']}")
         return True, "started"
 
-    def stop_owned_only(self):
-        """只终止 OWNED 句柄（红线：收养态与无关 ssh 进程永不碰）。"""
-        if self.state == STATE_OWNED and self.proc is not None:
+    def stop_owned_only(self, wait_timeout: float = 3.0):
+        """只终止 `OWNED` 进程：先 `terminate()`，等待超时后 `kill()` 兜底；绝不碰收养或无关进程。"""
+        proc = self.proc
+        if self.state == STATE_OWNED and proc is not None:
             try:
-                self.proc.terminate()
+                proc.terminate()
+                wait_fn = getattr(proc, "wait", None)
+                if callable(wait_fn):
+                    try:
+                        wait_fn(timeout=wait_timeout)
+                    except subprocess.TimeoutExpired:
+                        kill_fn = getattr(proc, "kill", None)
+                        if callable(kill_fn):
+                            kill_fn()
+                            try:
+                                wait_fn(timeout=wait_timeout)
+                            except Exception:
+                                pass
             except Exception as exc:  # noqa: BLE001
                 self.log(f"tunnel terminate error (ignored): {exc}")
         self.proc = None

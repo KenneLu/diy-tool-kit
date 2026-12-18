@@ -1,26 +1,23 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: update_ui | TEMPLATE-VER: 1.1.0
-"""update_ui｜统一更新交互：下载进度弹窗 → 下载完成 → 立即更新 / 稍后更新。
+# TEMPLATE-MODULE: update_ui | TEMPLATE-VER: 1.2.0
+"""update_ui｜统一更新交互：下载进度弹窗 → 校验准备 → 立即更新 / 稍后更新。
 
-为什么在模板：四个工具的「下载并更新」原本各自弹气泡/甚至没有反馈（点了像没反应）。
-交互与文案必须统一，且**只能有一份实现**，否则每个工具都会慢慢长出自己的分支。
+流程（`run_download_dialog` 一次模态完成）：
 
-流程（``run_download_dialog`` 一次模态完成）：
+1. 打开即显示「正在下载更新…」与进度条（服务端给出 `Content-Length` 时为确定进度，
+   否则为不确定动画）；下载中实时刷新百分比与已下载字节；
+2. 下载字节达到 100% 后切换为「下载完成，正在校验并准备更新…」；
+3. 准备完成：进度条满格，标题变为「更新已下载完成」，出现「立即更新 / 稍后更新」按钮，
+   并说明更新需要退出本软件后才能应用：
+   - 立即更新 → 返回 `"apply"`（调用方走退出路径并拉起 pending 替换脚本）；
+   - 稍后更新 / 完成后关窗 → 返回 `"later"`（pending 脚本保留，下次退出时自动执行）；
+   - 下载失败后点「关闭」或关窗 → 返回 `None`（不触发应用更新提示）。
 
-1. 打开即显示「正在下载更新…」+ 进度条（服务端给了 Content-Length 就是确定进度，
-   否则不确定动画）；下载中实时刷新百分比 / 已下载字节。
-2. 下载到 100% 后显示「下载完成，正在校验并准备更新…」。
-3. 准备完成：进度条满格，标题变为「更新已下载完成」，出现「立即更新 / 稍后更新」两个
-   按钮，并明确说明：**更新需要退出本软件后才能应用**。
-   - 立即更新 → 返回 ``"apply"``（调用方负责走退出路径并拉起 pending 替换脚本）；
-   - 稍后更新 / 关窗 → 返回 ``"later"``（pending 脚本保留，下次退出时自动执行）；
-   - 下载失败 → 弹窗内显示错误 + 「关闭」，返回 ``None``。
+线程契约：必须在拥有 Tk 的线程调用（工具通过 UI 队列封送）。`download` 回调在后台线程执行，
+对话框用 `after()` 轮询结果队列，Tk 对象不跨线程。
 
-线程契约：**必须在拥有 Tk 的线程调用**（工具的 ui_post / UI 队列负责封送）。``download``
-回调在后台线程执行；对话框用 ``after()`` 轮询结果队列，Tk 对象不跨线程。
-
-``screenshot_dir=`` 只给**本地视觉验收**用（自动截「下载中」「已完成」两态然后自动关窗），
-CI/门禁不要传：测试不得产生真实窗口副作用。
+`screenshot_dir=` 仅用于本地视觉验收（自动截「下载中」「已完成」两态并关窗），
+自动化测试与 CI 不传该参数，避免产生真实窗口副作用。
 """
 import queue
 import threading
@@ -198,6 +195,11 @@ def _apply_window_icon(root, icon, log):
         log("window icon skipped:", exc)
 
 
+def _close_decision_for_phase(phase):
+    """按对话框阶段决定关闭窗口时的返回值：仅完成态返回 'later'，失败或其他态返回 None。"""
+    return "later" if phase == "done" else None
+
+
 def run_download_dialog(download, *, lang="zh", app_name="", parent=None, log=print,
                         icon=None, screenshot_dir=None):
     """模态更新对话框。返回 ``"apply"`` / ``"later"`` / ``None``（失败或关窗）。
@@ -264,16 +266,17 @@ def run_download_dialog(download, *, lang="zh", app_name="", parent=None, log=pr
             state["decision"] = "later"
         root.destroy()
 
+    def do_close():
+        state["decision"] = None
+        root.destroy()
+
     btn_apply.configure(command=do_apply)
     btn_later.configure(command=do_later)
-    btn_close.configure(command=do_later)
+    btn_close.configure(command=do_close)
 
     def show_done_buttons():
         btn_apply.pack(side="left")
         btn_later.pack(side="left", padx=(10, 0))
-
-    def show_close_button():
-        btn_close.pack(side="left")
 
     def show_error_buttons():
         btn_retry.pack(side="left")
@@ -287,7 +290,10 @@ def run_download_dialog(download, *, lang="zh", app_name="", parent=None, log=pr
         if state["phase"] == "downloading":
             status_var.set(table["wait"])
             return
-        do_later()
+        if _close_decision_for_phase(state["phase"]) == "later":
+            do_later()
+        else:
+            do_close()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
@@ -307,6 +313,8 @@ def run_download_dialog(download, *, lang="zh", app_name="", parent=None, log=pr
                             state["determinate"] = True
                         bar["value"] = percent
                         pct_var.set(format_progress(done, total, lang))
+                        if done >= total:
+                            status_var.set(table["preparing"])
                     else:
                         pct_var.set(format_progress(done, 0, lang))
                     if (shots is not None and not state["shot_running"]
