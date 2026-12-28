@@ -45,7 +45,7 @@ VERSION = "1.0.0"
 
 ## 仓库内容
 
-- **代码**：15 个公共模块（位于仓库根）+ 2 个模板自有件（[baseline](baseline/README.md) 仓库基线规范、
+- **代码**：16 个公共模块（位于仓库根）+ 2 个模板自有件（[baseline](baseline/README.md) 仓库基线规范、
   [build_release](build_release/README.md) 构建与发版脚手架，内含 `version_file.py` 版本元数据写入器）+ 各模块 README。
 - **验收**：[ota_test/](ota_test/README.md) —— 模板自带的本地 OTA 验收测试（无网络、无真实应用）；
   工具仓构建与 CI 直接调用。
@@ -65,12 +65,13 @@ VERSION = "1.0.0"
 | [update_ui](update_ui/README.md) | 统一更新交互（检查消息编排 + 下载进度弹窗 → 立即更新 / 稍后更新） |
 | [mcp_kit](mcp_kit/README.md) | 模型上下文协议服务公共层（协议循环 + 生成器 + 薄适配） |
 | [i18n](i18n/README.md) | 轻量中英双表（数据驱动、`zh` 基准表回退） |
-| [icons](icons/README.md) | 构建期双 `.ico` 与分层状态帧生成 |
+| [icons](icons/README.md) | 构建期双 `.ico`、分层状态帧与统一右下角隧道在线角标（`draw_tunnel_badge`） |
 | [tray_kit](tray_kit/README.md) | 单实例互斥体 / `show.request` 静默移交 / `--quit` / 令牌掩码 / 线程安全签名重画 / 退出确认 |
 | [tray_icons](tray_icons/README.md) | 托盘状态贴图运行时线程安全加载（按 DPI 选档与外置目录覆盖） |
 | [log_kit](log_kit/README.md) | 滚动日志 1 MB × 3（fail-safe 退化 + 打开日志目录） |
 | [service_link](service_link/README.md) | 线程安全服务所有权状态机（唯一性、收养恢复、防抖与有界清理） |
-| [tunnel_kit](tunnel_kit/README.md) | SSH 反向隧道统一管理（真实命令行收养探测、退避自愈、OWNED 有界停止） |
+| [tunnel_kit](tunnel_kit/README.md) | 基于 OpenSSH 的 SSH 反向隧道管理（单/多目标编排、`~/.ssh/config` 主机发现、私钥/Agent 扫描、先探后等自愈与精确停止） |
+| [tunnel_ui](tunnel_ui/README.md) | 统一 OpenSSH 隧道交互（设置页 `TunnelTabFrame` + 主机发现勾选导入弹窗 + 托盘子菜单 `build_tunnel_menu_items`） |
 | [baseline](baseline/README.md) | 仓库基线件规范（双语 README / CHANGELOG / LICENSE / `.gitignore`） |
 | [build_release](build_release/README.md) | 构建脚本、发版脚本与 GitHub Actions 工作流脚手架 |
 

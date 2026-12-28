@@ -2,6 +2,14 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## 2026-12-28 (v1.0.1：OpenSSH 隧道统一方案与基础件加固)
+
+- `tunnel_kit` **0.4.0**：统一确立 Windows OpenSSH 方案（系统全路径 `ssh.exe` / `ssh-add.exe` + `~/.ssh/config` + `~/.ssh` 私钥，不依赖 PuTTY）。新增 `TunnelManager` 多目标编排（`seed_wanted` / 先探后等零盲区 `run_monitor_loop` / `wake` / 边沿通知 `on_transition` / `stderr` 首行采集）、`~/.ssh/config` 主机发现（支持 `Include`、`Host *` 继承、剥离未加引号行内 `#` 注释、畸形 `Include` 容错、默认过滤 Git 托管域名与已配置标记）、`scan_ssh_agent_keys()` 与 `BatchMode=yes` 只读免密连通性探测；加固 `_iter_process_cmdlines()` 含空格可执行路径引号保留与 `matches_tunnel_cmdline_args()` 逐参数去引号及默认 22 端口精确匹配。
+- `tunnel_ui` **1.1.0**：新增统一中英双语设置页组件 `TunnelTabFrame`（6 列状态总览表、内联双列编辑与连断、非侵入式 `refresh_status_only`、可选 `theme_colors` 深浅主题适配、异步 `_scan_keys` 与严格单 UI 线程 `_post_ui` 保护）、OpenSSH 主机发现勾选导入弹窗 `run_discover_hosts_dialog`（并发免密测试与一键导入连接），以及 `pystray` 签名安全托盘子菜单 `build_tunnel_menu_items` / `menu_signature_part`（支持 10 分钟/30 分钟档位、可选隐藏重复巡检子菜单与可选 `stop_adopted` 停止边界）。
+- `icons` **2.2.0**：新增 `draw_tunnel_badge` 与 2 参尺寸感知包装器 `tunnel_badge_artist`，在 16px–64px 原分辨率原生叠绘亮黄白边隧道角标；`appconfig` 改惰性读取，消除 `app_params -> icon_pipeline -> template.icons -> appconfig` 循环导入。
+- 基础件与仓级校验（并入 v1.0.1）：新增 `config_kit` 原子 JSON 配置读写与敏感键拦截、`repo_gate.py` 6 项只读工具仓工程校验；下沉 `tray_kit` 重复启动 `show.request` 移交与 `autostart` `AUTOSTART_TARGET="runtime"` 模式；修复 `temp_kit` 清理句柄释放、`update_helper` 校验/快照/防重入与 `service_link` 并发状态机缺陷。
+- 规范与互引：同步更新根 `README.md`、`docs/工具类型/托盘工具.md`、`docs/迁移与工具对照.md`、`appconfig/README.md`、`tray_icons/README.md`、`icons/README.md`、`tunnel_kit/README.md`、`tunnel_ui/README.md`。
+
 ## 2026-11-12 (temp_kit 1.1.0：崩溃日志兜底目录显式排除在 sweep 之外)
 
 - `temp_kit` **1.1.0**：崩溃日志兜底目录（`%TEMP%\<APP_ID>\crash\`）**显式排除在 sweep 之外**。

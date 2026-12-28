@@ -44,7 +44,7 @@ if _card is not None:
 | `AUTOSTART_TARGET` | str | 可选 | 开机自启路径模式：`"stable"`（优先指向 `INSTALL_EXE`）或 `"runtime"`（指向当前运行中的可执行文件）；默认 `"stable"` |
 | `ICON_DRAW(size)` | callable | 二选一 | 图标绘制函数：**单参** size → `PIL.Image`（icons 以 `ICON_DRAW(256)` 调用） |
 | `ICON_ASSET` | str \| None | 二选一 | 手工 png 路径；非 None 时**优先于** `ICON_DRAW`。与 `ICON_DRAW` 至少给一个 |
-| `ICON_STATE_ARTISTS` | dict \| None | 可选 | 状态绘制器表 `[状态名 → callable(base256) -> Image256]`。默认 `None`，icons 消费 |
+| `ICON_STATE_ARTISTS` | dict \| None | 可选 | 状态绘制器表：`[状态名 → callable(base256) -> Image256]`（1 参）或尺寸感知 `[状态名 → callable(base256, size) -> Image]`（2 参，如 `icons.tunnel_badge_artist`，在 16px–64px 原分辨率叠加清晰角标）。默认 `None`，`icons` 消费 |
 
 ## 采纳步骤
 
@@ -58,3 +58,4 @@ if _card is not None:
 - 一个字段两处定义 = 迟早漂移：新增参数先问「是不是所有工具都该有」，是 → 改 kit 与本文档；
   否 → 放工具自己的配置。
 - `AUTOSTART_KEY` 默认跟随 `APP_NAME`：只覆盖 `APP_NAME` 时它自动跟随；需固定 ASCII 键名时显式给。
+- `icons` 2.2.0 起惰性读取 `appconfig` 参数，允许 `src/app_params.py` 经 `icon_pipeline` 导入 `template.icons.tunnel_badge_artist` / `draw_tunnel_badge` 而不触发循环导入。

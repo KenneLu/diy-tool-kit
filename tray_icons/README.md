@@ -34,4 +34,4 @@ tray_icons.set_state("running")
 
 ## 与图标构建工具的分工
 
-`icons.make_state_icons` 在构建期生成全部状态帧并随包分发；`tray_icons` 在运行期按档位加载，不携带运行时绘制逻辑。消费方测试应校验状态键集与 `resources/icons/` 目录状态集完全一致。
+`icons.make_state_icons` 在构建期生成全部状态帧并随包分发（其中 `*_tunnel` 隧道在线态由 `icons.tunnel_badge_artist` / `draw_tunnel_badge` 在 16px–64px 原分辨率原生叠绘右下角亮黄白边角标）；`tray_icons` 在运行期按档位加载，不携带运行时绘制逻辑。消费方测试应校验状态键集与 `resources/icons/` 目录状态集完全一致。
