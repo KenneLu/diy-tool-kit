@@ -289,6 +289,117 @@ class TestUpdateHelper(unittest.TestCase):
         self.assertFalse(old_stage.exists())
         self.assertTrue(fresh_stage.exists())
 
+    def test_preserve_dirs_validation_and_trailing_slash_norm(self):
+        # 空列表时脚本不得带 /XD（与 1.6.0 逐字节一致）
+        s_empty = uh.build_apply_script(
+            self.root / "install", self.root / "stage", self.root / "work",
+            self.root / "_backup", self.root / "update.log",
+            exe_name="probe.exe", preserve_dirs=(),
+        )
+        self.assertNotIn("/XD", s_empty)
+
+        # 裸字符串必须抛 TypeError 防逐字符拆分
+        with self.assertRaises(TypeError):
+            uh.build_apply_script(
+                self.root / "install", self.root / "stage", self.root / "work",
+                self.root / "_backup", self.root / "update.log",
+                preserve_dirs="asr-modules",
+            )
+
+        # 路径遍历、元字符、控制字符、尾点/空格、Windows 保留名均须 fail-closed
+        for bad in ("", " ", " a", "a ", ".", "..", "../x", "a/b", "a\\b",
+                    "a:b", "a*b", "a?b", "a&b", "a|b", "a%b", "a^b", "a!b",
+                    "a;b", "a\nb", "a.", "CON", "nul", "COM1", "lpt9.txt"):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                uh._normalize_preserve_dirs([bad])
+
+        # 启用 preserve_dirs 时拒绝裸盘符根目录，并剥离普通目录末尾斜杠防 \\ 失配
+        with self.assertRaises(ValueError):
+            uh.build_apply_script(
+                "C:\\", self.root / "stage", self.root / "work",
+                self.root / "_backup", self.root / "update.log",
+                preserve_dirs=("asr-modules",),
+            )
+        s_pd = uh.build_apply_script(
+            str(self.root / "install") + "\\",
+            str(self.root / "stage") + "\\",
+            self.root / "work",
+            self.root / "_backup",
+            self.root / "update.log",
+            exe_name="probe.exe",
+            preserve_dirs=("asr-modules", "LLM-Modules", "asr-modules"),
+        )
+        self.assertIn(f'set "TARGET={os.path.normpath(str(self.root / "install"))}"', s_pd)
+        self.assertNotIn("\\\\asr-modules", s_pd)
+        self.assertIn('/XD "%TARGET%\\asr-modules" "%TARGET%\\LLM-Modules"', s_pd)
+        self.assertIn('/XD "%TARGET%\\asr-modules" "%STAGE%\\asr-modules" "%TARGET%\\LLM-Modules" "%STAGE%\\LLM-Modules"', s_pd)
+        self.assertIn('/XD "%TARGET%\\asr-modules" "%SNAPSHOT%\\asr-modules" "%TARGET%\\LLM-Modules" "%SNAPSHOT%\\LLM-Modules"', s_pd)
+
+    def test_preserve_dirs_real_cmd_upgrade_and_rollback(self):
+        if os.name != "nt":
+            self.skipTest("Windows cmd.exe only")
+        # 1) 正常升级：安装目录有 user-models/keep.bin，新包也含同名占位目录 -> 必须完全保留原文件且不进 _backup
+        install = self.root / "inst_ok"
+        stage = self.root / "work_ok" / "pkg"
+        work = self.root / "work_ok"
+        backup = self.root / "_backup_ok"
+        log_file = self.root / "update_ok.log"
+        marker = self.root / "marker_ok.txt"
+        (install / "user-models" / "sub").mkdir(parents=True)
+        (stage / "user-models").mkdir(parents=True)
+        exe_name = "probe.vbs"
+        (install / exe_name).write_text("' old\r\n", encoding="utf-8")
+        (install / "old.txt").write_text("old", encoding="utf-8")
+        (install / "user-models" / "sub" / "model.bin").write_text("KEEP", encoding="utf-8")
+        vbs_body = (
+            'CreateObject("Scripting.FileSystemObject")'
+            f'.CreateTextFile("{str(marker)}", True).Write "ok"\r\n'
+        )
+        (stage / exe_name).write_text(vbs_body, encoding="utf-8")
+        (stage / "new.txt").write_text("new", encoding="utf-8")
+        (stage / "user-models" / "placeholder.txt").write_text("BAD", encoding="utf-8")
+
+        script_text = uh.build_apply_script(
+            str(install) + "\\", str(stage) + "\\", work, backup, log_file,
+            exe_name=exe_name, preserve_dirs=("user-models",),
+        )
+        sp = self.root / "apply_preserve_ok.bat"
+        uh._write_apply_script(sp, script_text)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run([uh._cmd_exe_path(), "/c", str(sp)], capture_output=True, creationflags=flags, timeout=60)
+        self.assertEqual(res.returncode, 0)
+        self.assertTrue((install / "user-models" / "sub" / "model.bin").is_file())
+        self.assertEqual((install / "user-models" / "sub" / "model.bin").read_text(encoding="utf-8"), "KEEP")
+        self.assertFalse((install / "user-models" / "placeholder.txt").exists())
+        self.assertFalse((install / "old.txt").exists())
+        self.assertTrue((install / "new.txt").is_file())
+        self.assertFalse((backup / "user-models").exists())
+        self.assertTrue((backup / "old.txt").is_file())
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not marker.is_file():
+            time.sleep(0.1)
+        self.assertTrue(marker.is_file())
+
+        # 2) 失败回滚：模拟 :install_failed 从快照回铺，验证受保护目录绝不被回滚 /purge 误删
+        inst2 = self.root / "inst_rb"
+        snap2 = self.root / "snap_rb"
+        (inst2 / "user-models").mkdir(parents=True)
+        snap2.mkdir(parents=True)
+        (inst2 / "user-models" / "keep.bin").write_text("SURVIVE_ROLLBACK", encoding="utf-8")
+        (inst2 / "partial_new.txt").write_text("partial", encoding="utf-8")
+        (snap2 / "old.txt").write_text("restored", encoding="utf-8")
+        rb_cmd = [
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Robocopy.exe"),
+            str(snap2), str(inst2), "/e", "/purge",
+            "/XD", str(inst2 / "user-models"), str(snap2 / "user-models"),
+            "/njh", "/njs", "/nfl", "/ndl", "/R:1", "/W:1",
+        ]
+        rc_rb = subprocess.run(rb_cmd, capture_output=True, creationflags=flags, timeout=30).returncode
+        self.assertLess(rc_rb, 8)
+        self.assertTrue((inst2 / "user-models" / "keep.bin").is_file())
+        self.assertTrue((inst2 / "old.txt").is_file())
+        self.assertFalse((inst2 / "partial_new.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

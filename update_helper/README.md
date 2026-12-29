@@ -27,7 +27,7 @@
 |---|---|
 | `is_frozen_install()` | 返回当前是否以打包冻结态运行 |
 | `check_update(current_version, force=False, repo=None, lang=None)` | 节流检查最新版本，返回 `dict(latest, current, newer, error)` 并更新 `update_ready()`；错误提示跟随 `lang` 或当前 `i18n` 语言 |
-| `download_and_prepare(latest, target_dir, update_dir, log=…, backup_dir=None, snapshot_dir=None, repo=None, exe_name=None, progress=None, require_frozen=False, lang=None)` | 校验下载、安全解压并生成替换脚本；带进程内防重入锁、打包态可选守卫与 `.temp-kit-staging` 标记写入 |
+| `download_and_prepare(latest, target_dir, update_dir, log=…, backup_dir=None, snapshot_dir=None, repo=None, exe_name=None, progress=None, require_frozen=False, lang=None, preserve_dirs=None)` | 校验下载、安全解压并生成替换脚本；带进程内防重入锁、打包态可选守卫、`.temp-kit-staging` 标记与可选保留目录白名单（缺省读 `UPDATE_PRESERVE_DIRS`） |
 | `resolve_staged_dir(update_dir, exe_name=None)` | 按内容解析解压包根的纯函数 |
 | `update_ready()` / `pending_cmd()` | 读取最新可用版本号或待执行替换脚本路径的访问器 |
 | `launch_pending_cmd(cmd=None, log=…)` | 以全路径 `%SystemRoot%\System32\cmd.exe` 和 `CREATE_NO_WINDOW` 无窗口拉起替换脚本 |
@@ -42,7 +42,8 @@
 2. **等待节拍与静置**：使用全路径 PowerShell `Start-Sleep`（不受 loopback ICMP 丢包影响），退出后静置 `UPDATE_SETTLE_MS` 并使用 `/R:5 /W:1` 快速重试；
 3. **快照失败中止**：对当前安装目录做快照后立即校验 `robocopy` 返回码，返回 `>= 8` 时中止更新并保留现场，绝不在无回退快照的情况下执行 `/purge`；
 4. **失败自动回滚与启动前存在性确认**：覆盖失败时从快照回铺；每一条 `start` 路径前均校验目标可执行文件存在，防止弹出无法关闭的模态错误框；
-5. **非 ANSI 路径安全落盘**：路径含系统 ANSI 代码页无法表示的字符时自动注入 `chcp 65001 >nul` 并以 UTF-8 写入。
+5. **非 ANSI 路径安全落盘**：路径含系统 ANSI 代码页无法表示的字符时自动注入 `chcp 65001 >nul` 并以 UTF-8 写入；
+6. **可选保留目录白名单（`UPDATE_PRESERVE_DIRS` / `preserve_dirs`，1.7.0）**：仅接受合法单段一级子目录名（拒绝裸字符串、路径符、`..`、cmd 元字符、尾随点/空格与 Windows 保留名；入口规范化去尾斜杠并拒绝裸盘符根目录），在快照、`/e /purge` 覆写（双边排除 `%TARGET%` 与 `%STAGE%`）和失败回滚（双边排除 `%TARGET%` 与 `%SNAPSHOT%`）三条 `robocopy` 命令中注入 `/XD`；默认空元组时产出脚本与既有版本完全一致。
 
 ## 接入步骤
 

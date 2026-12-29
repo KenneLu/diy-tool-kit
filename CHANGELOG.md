@@ -2,6 +2,12 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## 2026-12-29 (update_helper 1.7.0 / appconfig 2.2.0：在线更新保留目录白名单)
+
+- `appconfig` **2.2.0**：新增可选参数 `UPDATE_PRESERVE_DIRS = ()`（默认空元组，对其余工具零影响；覆盖时拒绝裸字符串以防逐字符拆分）。
+- `update_helper` **1.7.0**：`build_apply_script()` 与 `download_and_prepare()` 新增可选 `preserve_dirs=None`（缺省读取 `appconfig.UPDATE_PRESERVE_DIRS`），仅接受安全单段一级子目录名（拒绝裸字符串、路径符、`..`、尾随点/空格、cmd 元字符与 Windows 保留名；入口规范化去尾斜杠并拒绝裸盘符根），在快照（`%TARGET%`）、`/e /purge` 覆写（双边排除 `%TARGET%` 与 `%STAGE%`）及失败回滚（双边排除 `%TARGET%` 与 `%SNAPSHOT%`）三条 `robocopy` 命令中注入 `/XD`，既防止误删安装目录内保留资产、又避免无谓跨盘拷贝大体积快照。
+- `ota_test` 与单元测试：新增 `preserve_dirs` 真实批处理替换、同名占位目录防覆盖、回滚保护及非法白名单 fail-closed 验收；同步更新 `appconfig/README.md`、`update_helper/README.md`、`ota_test/README.md` 与 `docs/公共规范.md`。
+
 ## 2026-12-28 (v1.0.1：OpenSSH 隧道统一方案与基础件加固)
 
 - `tunnel_kit` **0.4.0**：统一确立 Windows OpenSSH 方案（系统全路径 `ssh.exe` / `ssh-add.exe` + `~/.ssh/config` + `~/.ssh` 私钥，不依赖 PuTTY）。新增 `TunnelManager` 多目标编排（`seed_wanted` / 先探后等零盲区 `run_monitor_loop` / `wake` / 边沿通知 `on_transition` / `stderr` 首行采集）、`~/.ssh/config` 主机发现（支持 `Include`、`Host *` 继承、剥离未加引号行内 `#` 注释、畸形 `Include` 容错、默认过滤 Git 托管域名与已配置标记）、`scan_ssh_agent_keys()` 与 `BatchMode=yes` 只读免密连通性探测；加固 `_iter_process_cmdlines()` 含空格可执行路径引号保留与 `matches_tunnel_cmdline_args()` 逐参数去引号及默认 22 端口精确匹配。

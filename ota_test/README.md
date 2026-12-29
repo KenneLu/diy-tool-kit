@@ -33,7 +33,8 @@ python src\template\ota_test\run_local_ota_test.py --app-id reme-helper
 1. 包根解析：稳定 `<APP_ID>/`、任意单一目录名、扁平 zip、歧义（两个目录都含 exe）、
    缺 exe —— 后两者必须 fail-closed；
 2. 完整替换链（真 `download_and_prepare()` + 真渲染 bat）；
-3. 缺 exe 的包在生成替换脚本之前就中止（绝不进“退出后才失败”的路径）。
+3. 可选保留目录白名单 `preserve_dirs`（跳过快照拷贝、防止 `/e /purge` 删除或新包同名占位目录覆盖、失败回滚保护及非法目录名 fail-closed）；
+4. 缺 exe 的包在生成替换脚本之前就中止（绝不进“退出后才失败”的路径）。
 
 ## 不覆盖（由发布侧门禁负责）
 

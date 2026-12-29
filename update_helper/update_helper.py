@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: update_helper | TEMPLATE-VER: 1.6.0
+# TEMPLATE-MODULE: update_helper | TEMPLATE-VER: 1.7.0
 """update_helper｜在线更新三段式：查（GitHub Releases）→ 下（zip + sha256）→ 换（退出后铺目录并重启）。
 
 核心设计边界：
@@ -26,10 +26,21 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 try:
     from template import temp_kit
+    from template import appconfig as _appconfig
     from template.appconfig import APP_ID, EXE_NAME, REPO_NAME, REPO_OWNER
 except ImportError:
     import temp_kit
+    import appconfig as _appconfig  # type: ignore[no-redef]
     from appconfig import APP_ID, EXE_NAME, REPO_NAME, REPO_OWNER
+
+UPDATE_PRESERVE_DIRS = tuple(getattr(_appconfig, "UPDATE_PRESERVE_DIRS", ()) or ())
+
+_RESERVED_WIN_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+_UNSAFE_PRESERVE_CHARS = frozenset('/\\:*?"<>|&%^!;\r\n\t\x00')
 
 REPO = f"{REPO_OWNER}/{REPO_NAME}"
 CHECK_INTERVAL = 24 * 3600
@@ -199,12 +210,12 @@ echo [{stamp}] settled after wait - copying >> "%LOG%"
 rem Snapshot the CURRENT install first. The previous BACKUP is NOT deleted here: it is the
 rem rollback source and is only rotated AFTER a copy that succeeded.
 if exist "%SNAPSHOT%" rmdir /s /q "%SNAPSHOT%"
-%SystemRoot%\System32\Robocopy.exe "%TARGET%" "%SNAPSHOT%" /e /njh /njs /nfl /ndl /R:5 /W:1 >nul
+%SystemRoot%\System32\Robocopy.exe "%TARGET%" "%SNAPSHOT%" /e{xd_snapshot} /njh /njs /nfl /ndl /R:5 /W:1 >nul
 set "SNAP_RC=%ERRORLEVEL%"
 echo [{stamp}] snapshot rc=%SNAP_RC% >> "%LOG%"
 if %SNAP_RC% geq 8 goto snapshot_failed
 rem /purge removes files the previous version left behind.
-%SystemRoot%\System32\Robocopy.exe "%STAGE%" "%TARGET%" /e /purge /njh /njs /nfl /ndl /R:5 /W:1 >> "%LOG%" 2>&1
+%SystemRoot%\System32\Robocopy.exe "%STAGE%" "%TARGET%" /e /purge{xd_install} /njh /njs /nfl /ndl /R:5 /W:1 >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 echo [{stamp}] copied rc=%RC% >> "%LOG%"
 if %RC% geq 8 goto install_failed
@@ -235,7 +246,7 @@ rem robocopy: 0-7 = success, >=8 = failure. On failure NEVER start the new exe; 
 rem previous version from the snapshot so the tool comes back, and leave a marker for the app.
 > "%FAILED%" echo update failed {stamp}: install rc=%RC%
 echo [{stamp}] INSTALL FAILED rc=%RC% - restoring from snapshot >> "%LOG%"
-%SystemRoot%\System32\Robocopy.exe "%SNAPSHOT%" "%TARGET%" /e /purge /njh /njs /nfl /ndl /R:5 /W:1 >> "%LOG%" 2>&1
+%SystemRoot%\System32\Robocopy.exe "%SNAPSHOT%" "%TARGET%" /e /purge{xd_rollback} /njh /njs /nfl /ndl /R:5 /W:1 >> "%LOG%" 2>&1
 if errorlevel 8 goto install_dead
 rem rc<8 means "the restore did not error", NOT "the exe is now there" - the snapshot
 rem itself can be missing it. EVERY path that reaches a start must verify on its own:
@@ -403,34 +414,92 @@ def verify_zip_sha256(zip_path, sha_text, lang=None):
         return False, _msg("sha_mismatch", lang=lang, wanted=wanted[:12], actual=actual[:12])
     return True, ""
 
+def _normalize_preserve_dirs(preserve_dirs=None):
+    """校验并规整在线更新保留目录白名单（仅允许安全的单段一级子目录名，fail-closed）。"""
+    raw = UPDATE_PRESERVE_DIRS if preserve_dirs is None else preserve_dirs
+    if isinstance(raw, (str, bytes)):
+        raise TypeError("preserve_dirs must be a sequence of directory names, not a bare string")
+    out = []
+    seen = set()
+    for item in (raw or ()):
+        if not isinstance(item, str):
+            raise TypeError(f"preserve_dirs entry must be str, got {type(item).__name__}")
+        if not item or item != item.strip() or item.endswith("."):
+            raise ValueError(f"invalid preserve dir name (empty/whitespace/trailing dot): {item!r}")
+        if item in (".", ".."):
+            raise ValueError(f"invalid preserve dir name: {item!r}")
+        if any((ch in _UNSAFE_PRESERVE_CHARS) or (ord(ch) < 32) or (ord(ch) == 127) for ch in item):
+            raise ValueError(f"unsafe character in preserve dir name: {item!r}")
+        if item.split(".")[0].lower() in _RESERVED_WIN_NAMES:
+            raise ValueError(f"Windows reserved name not allowed in preserve_dirs: {item!r}")
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return tuple(out)
+
+
+def _normalize_bat_dir(path_val, label, forbid_drive_root=False):
+    """规整写入 bat 变量的目录路径，去除末尾斜杠以防 `%TARGET%\\<dir>` 拼出双反斜杠导致 `/XD` 静默失配。"""
+    raw = str(path_val or "").strip()
+    if not raw:
+        raise ValueError(f"{label} must not be empty")
+    norm = os.path.normpath(raw)
+    is_drive_root = (
+        (len(norm) == 3 and norm[1] == ":" and norm[2] in ("\\", "/"))
+        or norm in ("\\", "/")
+    )
+    if is_drive_root:
+        if forbid_drive_root:
+            raise ValueError(f"{label} cannot be a bare drive root when preserve_dirs is set: {raw!r}")
+        return norm
+    return norm.rstrip("\\/")
+
+
+def _format_xd_args(dir_names, root_vars):
+    if not dir_names:
+        return ""
+    quoted = [f'"{rv}\\{name}"' for name in dir_names for rv in root_vars]
+    return " /XD " + " ".join(quoted)
+
+
 def build_apply_script(target_dir, stage_dir, work_dir, backup_dir, log_path,
                        limit=UPDATE_WAIT_LIMIT, snapshot_dir=None, failed_marker=None,
-                       exe_name=None):
+                       exe_name=None, preserve_dirs=None):
     """生成替换脚本文本（**纯函数**，便于回归断言其语义要点）。
 
     语义要点（缺一即回归，见 README）：镜像名等待旧进程退出且**不用管道**、等待上限、
     备份在 target 之外、**替换前先快照且成功才轮转**、**检查 rc 且失败回铺不启动**、
-    失败写 marker、`/e /purge` 铺新、成功与放弃都走收尾、脚本自删。
+    失败写 marker、`/e /purge` 铺新、可选 `/XD` 保留目录白名单（同时保护快照、覆写与回滚）、
+    成功与放弃都走收尾、脚本自删。
     """
+    pdirs = _normalize_preserve_dirs(preserve_dirs)
     work_dir = Path(work_dir)
     if snapshot_dir is None:
         snapshot_dir = work_dir.parent / "_backup.pre"
     if failed_marker is None:
         failed_marker = failed_marker_path(work_dir)
+    forbid_root = bool(pdirs)
+    norm_target = _normalize_bat_dir(target_dir, "target_dir", forbid_drive_root=forbid_root)
+    norm_stage = _normalize_bat_dir(stage_dir, "stage_dir", forbid_drive_root=forbid_root)
+    norm_snapshot = _normalize_bat_dir(snapshot_dir, "snapshot_dir", forbid_drive_root=forbid_root)
     return _APPLY_BAT.format(
-        target=target_dir, stage=stage_dir, work=work_dir, backup=backup_dir,
-        snapshot=snapshot_dir, failed=failed_marker, log=log_path,
+        target=norm_target, stage=norm_stage, work=work_dir, backup=backup_dir,
+        snapshot=norm_snapshot, failed=failed_marker, log=log_path,
         # update_helper/#32：`exe_name=` 是**给测试用的替身口子** —— l-s2t 的 4 处测试刻意渲染
         # `probe.exe` / `probe.vbs` 而不是真 exe，那是 「替身必须存在」纪律在 bat
         # 渲染层的落实（避免渲染成真 exe 名、被误当真实更新执行）。缺省仍走 `EXE_NAME`。
         exe=(exe_name or EXE_NAME),
-        newexe=os.path.join(str(target_dir), (exe_name or EXE_NAME)),
+        newexe=os.path.join(norm_target, (exe_name or EXE_NAME)),
         limit=limit, tick_ms=UPDATE_WAIT_TICK_MS, settle_ms=UPDATE_SETTLE_MS,
         # 1.4.4：budget **必须与 limit 同源**。旧写法传模块常量 `UPDATE_WAIT_BUDGET_S`
         # （按 UPDATE_WAIT_LIMIT=120 算），调用方传 `limit=2` 时会渲染出
         # "2 polls x 1000ms (nominal budget 120s)"——一句不可能的话。
         budget_s=limit * UPDATE_WAIT_TICK_MS // 1000,
         stamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+        xd_snapshot=_format_xd_args(pdirs, ("%TARGET%",)),
+        xd_install=_format_xd_args(pdirs, ("%TARGET%", "%STAGE%")),
+        xd_rollback=_format_xd_args(pdirs, ("%TARGET%", "%SNAPSHOT%")),
     )
 
 def failed_marker_path(update_dir):
@@ -560,7 +629,7 @@ def _write_apply_script(script_path: Path, text: str) -> None:
 
 def download_and_prepare(latest, target_dir, update_dir, log=lambda *a: None,
                          backup_dir=None, snapshot_dir=None, repo=None, exe_name=None,
-                         progress=None, require_frozen=False, lang=None):
+                         progress=None, require_frozen=False, lang=None, preserve_dirs=None):
     """下载 zip（sha256 校验）→ 清空并安全解包 → 生成退出时执行的一次性替换脚本。
 
     安全与防呆约束：
@@ -568,10 +637,12 @@ def download_and_prepare(latest, target_dir, update_dir, log=lambda *a: None,
     - 进程内非阻塞互斥锁防止并发重复点击同时写入同一暂存目录；
     - 先建 `update_dir` 再写入 `.temp-kit-staging` 标记；
     - 解压前清空 `<update_dir>/package/` 并逐项校验 Zip Slip 路径越界；
-    - 包根按解压内容解析，支持扁平 zip 与单一顶层目录，0 个或多个候选均中止。
+    - 包根按解压内容解析，支持扁平 zip 与单一顶层目录，0 个或多个候选均中止；
+    - `preserve_dirs` 为 `None` 时默认读取 `appconfig.UPDATE_PRESERVE_DIRS`；非空时在下载前即做合法性校验（fail-closed）。
     """
     if require_frozen and not is_frozen_install():
         raise RuntimeError(_msg("not_frozen", lang=lang))
+    pdirs = _normalize_preserve_dirs(preserve_dirs)
     if not _DOWNLOAD_LOCK.acquire(blocking=False):
         raise RuntimeError(_msg("download_busy", lang=lang))
     try:
@@ -604,7 +675,8 @@ def download_and_prepare(latest, target_dir, update_dir, log=lambda *a: None,
             backup_dir = update_dir.parent / "_backup"
         log_path = update_dir.parent / "update.log"
         text = build_apply_script(target_dir, staged, update_dir, backup_dir, log_path,
-                                  snapshot_dir=snapshot_dir, exe_name=exe_name)
+                                  snapshot_dir=snapshot_dir, exe_name=exe_name,
+                                  preserve_dirs=pdirs)
         script = Path(tempfile.gettempdir()) / f"{APP_ID}-update.bat"
         _write_apply_script(script, text)
         _PUBLISHED["pending_cmd"] = str(script)

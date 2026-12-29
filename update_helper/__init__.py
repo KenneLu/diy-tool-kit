@@ -1,4 +1,4 @@
-# TEMPLATE-MODULE: update_helper | TEMPLATE-VER: 1.6.0
+# TEMPLATE-MODULE: update_helper | TEMPLATE-VER: 1.7.0
 """update_helper 包门面：只按引用绑定函数，动态状态通过 PEP 562 `__getattr__` 委派子模块真值。
 
 推荐使用 `update_ready()` / `pending_cmd()` 读取状态，退出收尾使用 `launch_pending_cmd()`。

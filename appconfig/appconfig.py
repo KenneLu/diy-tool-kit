@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: appconfig | TEMPLATE-VER: 2.1.0
+# TEMPLATE-MODULE: appconfig | TEMPLATE-VER: 2.2.0
 """appconfig｜工具参数区（参数卡机制）。
 
 工具共享库在本文件提供出厂默认值，自身可独立导入。
@@ -16,6 +16,7 @@
   EXE_NAME          打包产物 exe 文件名（更新器替换目标）
   AUTOSTART_KEY     开机自启 HKCU Run 键名；默认跟随覆盖后的 APP_NAME
   AUTOSTART_TARGET  开机自启指向策略："stable"（稳定安装位）或 "runtime"（当前运行目录），默认 "stable"
+  UPDATE_PRESERVE_DIRS  在线更新时安装目录内需保留的一级子目录名元组（默认空元组 `()`）；非空时由 `update_helper` 跳过快照、覆写清理与失败回滚
   ICON_DRAW(size) -> PIL.Image   图标绘制函数（以 ICON_DRAW(256) 调用）
   ICON_ASSET        相对仓库根的 png 路径或 None（与 ICON_DRAW 二选一，非 None 时优先）
   ICON_STATE_ARTISTS  dict[状态名, callable(base256)->Image256]；默认 None，图标构建工具消费
@@ -32,6 +33,7 @@ EXE_NAME = "my-helper.exe"
 
 AUTOSTART_KEY = APP_NAME   # 默认跟随 APP_NAME，参数卡可覆盖
 AUTOSTART_TARGET = "stable"  # "stable"（稳定安装位）或 "runtime"（当前运行目录）
+UPDATE_PRESERVE_DIRS = ()  # 在线更新时安装目录内保留的一级子目录名（默认空，对其余工具零影响）
 
 ICON_ASSET = None          # 手工 png（相对仓库根）；与 ICON_DRAW 二选一，非 None 时优先
 ICON_STATE_ARTISTS = None  # 状态绘制器表；工具以参数卡提供，icons 消费
@@ -72,5 +74,14 @@ if _card is not None:
     # AUTOSTART_KEY：参数卡显式给则用之；否则跟随（覆盖后的）APP_NAME
     AUTOSTART_KEY = getattr(_card, "AUTOSTART_KEY", APP_NAME)
     AUTOSTART_TARGET = getattr(_card, "AUTOSTART_TARGET", AUTOSTART_TARGET)
+    if hasattr(_card, "UPDATE_PRESERVE_DIRS"):
+        _raw_preserve = getattr(_card, "UPDATE_PRESERVE_DIRS")
+        if _raw_preserve is None:
+            UPDATE_PRESERVE_DIRS = ()
+        elif isinstance(_raw_preserve, (str, bytes)):
+            raise TypeError("UPDATE_PRESERVE_DIRS must be a sequence of directory names, not a bare string")
+        else:
+            UPDATE_PRESERVE_DIRS = tuple(_raw_preserve)
+        del _raw_preserve
 
 del _card

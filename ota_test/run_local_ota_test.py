@@ -105,12 +105,17 @@ def resolver_cases(root: Path) -> None:
           err or "no error")
 
 
-def _make_package(root: Path, app_id: str, exe_name: str, marker: Path) -> tuple[bytes, str, Path]:
+def _make_package(root: Path, app_id: str, exe_name: str, marker: Path,
+                  extra_files: dict[str, str] | None = None) -> tuple[bytes, str, Path]:
     pkg_root = root / "pkg" / app_id
     pkg_root.mkdir(parents=True)
     (pkg_root / exe_name).write_text(_vbs(marker, "new build"), encoding="utf-8")
     (pkg_root / "new.txt").write_text("new", encoding="utf-8")
     (pkg_root / "README.md").write_text("pkg", encoding="utf-8")
+    for rel, content in (extra_files or {}).items():
+        p = pkg_root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
     zip_path = root / "pkg.zip"
     with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as z:
         for path in sorted(pkg_root.rglob("*")):
@@ -155,7 +160,8 @@ def full_chain_case(root: Path, app_id: str, exe_name: str) -> None:
         uh._download = fake_download
         uh.tempfile = types.SimpleNamespace(gettempdir=lambda: str(tmpdir))
         uh.download_and_prepare("9.9.9", str(install), str(staging), log=lambda *a: None,
-                                repo="example/ota", exe_name=exe_name, progress=lambda *a: None)
+                                repo="example/ota", exe_name=exe_name, progress=lambda *a: None,
+                                preserve_dirs=())
         check("download progress callback delivered (1.5.2)",
               len(progress_calls) == 2 and progress_calls[-1] == len(raw), str(progress_calls))
         pending = uh.pending_cmd()
@@ -197,6 +203,95 @@ def full_chain_case(root: Path, app_id: str, exe_name: str) -> None:
         check("staging cleaned after success", not staging.exists())
         log_text = (data / "update.log").read_text(encoding="utf-8", errors="replace")
         check("update.log records done", "done" in log_text, log_text.replace("\r", " ").strip()[-160:])
+    finally:
+        uh._download = saved_download
+        uh.tempfile = saved_tempfile
+        uh._PUBLISHED["pending_cmd"] = None
+
+
+def preserve_dirs_chain_case(root: Path, app_id: str, exe_name: str) -> None:
+    print("[2b/4] preserve_dirs whitelist (skip snapshot, purge, stage collision & rollback)", flush=True)
+    # 1) 非法白名单 fail-closed
+    bad_type = False
+    try:
+        uh.build_apply_script(root / "i", root / "s", root / "w", root / "b", root / "u.log",
+                              preserve_dirs="user-models")
+    except TypeError:
+        bad_type = True
+    check("preserve_dirs rejects bare string (TypeError)", bad_type)
+
+    bad_vals_ok = True
+    for bad in ("../escape", "a\\b", "foo&calc", "CON", "foo.", "foo*"):
+        try:
+            uh.build_apply_script(root / "i", root / "s", root / "w", root / "b", root / "u.log",
+                                  preserve_dirs=(bad,))
+            bad_vals_ok = False
+        except ValueError:
+            pass
+    check("preserve_dirs rejects traversal, metachars, reserved & trailing-dot names", bad_vals_ok)
+
+    # 2) 真实替换链：安装目录含受保护目录 user-models/keep.bin，新包也含同名占位目录 user-models/placeholder.txt
+    data = root / "data"
+    install = data / "install"
+    (install / "user-models" / "nested").mkdir(parents=True)
+    (install / exe_name).write_text("' old build\r\n", encoding="utf-8")
+    (install / "old.txt").write_text("old", encoding="utf-8")
+    (install / "user-models" / "keep.bin").write_text("USER_MODEL_DATA", encoding="utf-8")
+    (install / "user-models" / "nested" / "weights.bin").write_text("WEIGHTS", encoding="utf-8")
+    staging = data / "update-staging"
+    marker = root / "restarted_preserve.txt"
+    raw, digest, _ = _make_package(
+        root, app_id, exe_name, marker,
+        extra_files={"user-models/placeholder.txt": "SHOULD_NOT_OVERWRITE"},
+    )
+    tmpdir = root / "tmp"
+    tmpdir.mkdir()
+
+    saved_download = uh._download
+    saved_tempfile = uh.tempfile
+    try:
+        def fake_download(url, dest, timeout=120.0, progress=None):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.name.endswith(".zip"):
+                dest.write_bytes(raw)
+            elif dest.name.endswith(".zip.sha256"):
+                dest.write_text(digest + "  pkg.zip\n", encoding="utf-8")
+
+        uh._download = fake_download
+        uh.tempfile = types.SimpleNamespace(gettempdir=lambda: str(tmpdir))
+        # 故意带尾反斜杠传入 target_dir，验证不会拼出 \\ 致 /XD 静默失配
+        uh.download_and_prepare(
+            "9.9.9", str(install) + "\\", str(staging), log=lambda *a: None,
+            repo="example/ota", exe_name=exe_name, preserve_dirs=("user-models",),
+        )
+        pending = uh.pending_cmd()
+        script_text = Path(pending).read_text(encoding="utf-8", errors="replace") if pending else ""
+        check("apply script injects /XD for snapshot, install (both TARGET & STAGE) and rollback (both TARGET & SNAPSHOT)",
+              '/XD "%TARGET%\\user-models"' in script_text
+              and '/XD "%TARGET%\\user-models" "%STAGE%\\user-models"' in script_text
+              and '/XD "%TARGET%\\user-models" "%SNAPSHOT%\\user-models"' in script_text
+              and '\\\\user-models' not in script_text,
+              script_text[:200])
+        check("preserve_dirs script launches", uh.launch_pending_cmd(log=lambda *a: None))
+
+        deadline = time.time() + 90
+        while time.time() < deadline and not marker.is_file():
+            time.sleep(0.2)
+        check("preserve_dirs update restarted new build", marker.is_file())
+        check("preserved user-models files survive intact & stage placeholder did NOT overwrite",
+              (install / "user-models" / "keep.bin").is_file()
+              and (install / "user-models" / "keep.bin").read_text(encoding="utf-8") == "USER_MODEL_DATA"
+              and (install / "user-models" / "nested" / "weights.bin").is_file()
+              and not (install / "user-models" / "placeholder.txt").exists())
+        check("non-preserved old.txt still purged & new.txt laid down",
+              (not (install / "old.txt").exists()) and (install / "new.txt").is_file())
+        backup = data / "_backup"
+        check("preserved dir was NOT copied into _backup (saves disk/time)",
+              (backup / "old.txt").is_file() and (not (backup / "user-models").exists()))
+        cleanup_deadline = time.time() + 5.0
+        while time.time() < cleanup_deadline and staging.exists():
+            time.sleep(0.1)
     finally:
         uh._download = saved_download
         uh.tempfile = saved_tempfile
@@ -329,6 +424,7 @@ def main(argv: list[str]) -> int:
     try:
         resolver_cases(root / "resolver")
         full_chain_case(root / "chain", app_id, probe_exe)
+        preserve_dirs_chain_case(root / "preserve", app_id, probe_exe)
         missing_exe_chain_case(root / "negative")
     finally:
         temp_kit.rmtree_cleanup(root)
