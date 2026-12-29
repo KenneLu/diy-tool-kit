@@ -4,7 +4,7 @@ Template library own versioning (TEMPLATE-VER), independent of any tool.
 
 ## 2026-12-29 (v1.1.1：改版本号前验证闭环规范与全家族 VERSION 回退适配)
 
-- `docs/公共规范.md`（§7.1、§9.1、附录 A）与 `build_release/README.md`：正式固化「**改版本号前验证闭环**」规范——保持 `build.bat` 轻量化，在修改版本号与打推 Tag 之前先保持旧版本号（改动挂 `## 2026-12-29 (v1.1.1：改版本号前验证闭环规范与全家族 VERSION 回退适配)`）完成本地 `preflight.py`（英文区域构建 + 单源打包 + 第一档自动本地模拟升级）与远端免 Tag CI（`tests.yml` + `workflow_dispatch` `release.yml`），全绿后再按 §9.1 改版本号（默认 `+0.0.1`）与推送打标；明确第一档无头预演由维护者/自动化默认跑测，第二档人工交互预演仅在更新弹窗 UI 本身改动时按需执行。
+- `docs/公共规范.md`（§7.1、§9.1、附录 A）与 `build_release/README.md`：正式固化「**改版本号前验证闭环**」规范——保持 `build.bat` 轻量化，在修改版本号与打推 Tag 之前先保持旧版本号（改动挂 `## Unreleased`）完成本地 `preflight.py`（英文区域构建 + 单源打包 + 第一档自动本地模拟升级）与远端免 Tag CI（`tests.yml` + `workflow_dispatch` `release.yml`），全绿后再按 §9.1 改版本号（默认 `+0.0.1`）与推送打标；明确第一档无头预演由维护者/自动化默认跑测，第二档人工交互预演仅在更新弹窗 UI 本身改动时按需执行。
 - `ota_test/run_local_ota_rehearsal.py`（**1.0.1**）、`build_release/package_release.py`（**1.0.1**）与 `build_release/release.bat`：支持 `VERSION` 定义在 `src/main.py` 的既有工具（`dsh-helper`、`reme-helper`、`opencodex-helper`）自动回退解析，覆盖全家族六款工具。
 - `build_release/preflight.py`（**1.1.0**）：新增 `--pre-bump`（改版本号前校验 `HEAD == @{u}` 与远端 CI 全绿而不误拦截旧版 Tag）、`--build-arg`（透传 `release` 等构建参数）与 `--no-pe-check`，并补齐对应单元测试。
 
@@ -1855,7 +1855,7 @@ notification but never rebuilt the menu — **the menu stayed Chinese forever**.
 - **Docs (task #9): release cadence recorded.** STANDARDS **item 7** (+ pointer in
   命名与版本): development does local commits only and does **not** touch the version number;
   bump + tag + push happen together as the single "release" action, and unreleased
-  work lives under `## 2026-12-29 (v1.1.1：改版本号前验证闭环规范与全家族 VERSION 回退适配)`. CONFORMANCE **§4.1.12** records the rule and the
+  work lives under `## Unreleased`. CONFORMANCE **§4.1.12** records the rule and the
   currently non-conforming instances (dsh 1.8.2 / ocx 1.2.2 / reme 1.2.6 / l-s2t
   1.4.1 are bumped-but-unreleased; rollback is the tool owners' task).
 
