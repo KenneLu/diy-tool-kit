@@ -152,6 +152,30 @@ def _check_release_bat(base: Path) -> list[str]:
         out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
         if proc.returncode != 0 or "--check-remote-ci" not in out or "--skip-ci-check" not in out or "flat" not in out:
             issues.append(f"release.bat 真 cmd 展开 PF_EXTRA 异常: rc={proc.returncode} out={out.strip()!r}")
+
+    # 完整真 cmd.exe 实跑校验：在隔离临时 git 仓中执行整份 release.bat --dry-run --skip-preflight，
+    # 拦截任意 if (...) 括号块内未转义括号等 cmd 解析崩溃（EXIT=255）。
+    full_repo = base / "release_bat_full"
+    bare_origin = base / "release_bat_origin.git"
+    (full_repo / "src").mkdir(parents=True)
+    (full_repo / "src" / "main.py").write_text('VERSION = "1.2.3"  # comment\n', encoding="utf-8")
+    (full_repo / "release.bat").write_bytes(TPL_RELEASE_BAT.read_bytes())
+    subprocess.run(["git", "init", "--bare", "-q", str(bare_origin)], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "commit", "-q", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "remote", "add", "origin", str(bare_origin)], check=True)
+    subprocess.run(["git", "-C", str(full_repo), "push", "-q", "-u", "origin", "main"], check=True)
+    full_proc = subprocess.run(
+        ["cmd", "/c", str(full_repo / "release.bat"), "--dry-run", "--skip-preflight"],
+        cwd=str(full_repo),
+        capture_output=True,
+    )
+    full_out = (full_proc.stdout + full_proc.stderr).decode("utf-8", "replace")
+    if full_proc.returncode != 0 or "[DRY-RUN] All gates passed" not in full_out or "[VERSION] 1.2.3" not in full_out:
+        issues.append(f"release.bat 整文件真 cmd --dry-run 实跑失败: rc={full_proc.returncode} out={full_out.strip()!r}")
     return issues
 
 

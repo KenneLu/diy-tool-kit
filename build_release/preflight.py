@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: preflight | TEMPLATE-VER: 1.1.0
+# TEMPLATE-MODULE: preflight | TEMPLATE-VER: 1.1.1
 """preflight｜发版与改版本号前的本地同源预检脚本（防本地绿、远端 CI 红、反复烧 Tag）。
 
 推荐在「改版本号 +0.0.1 与打推 Tag 之前」先跑通本预检（开发期保持旧版本号、改动挂 `CHANGELOG.md` 的
@@ -317,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             smoke_args=smoke_args,
             smoke_config=Path(args.smoke_config) if args.smoke_config else None,
             smoke_env_extra=smoke_env_extra or None,
+            verify_pe=not args.no_pe_check,
             tool_dir=tool_dir,
         )
         step("tier1-ota-rehearsal", ok, "ok" if ok else f"failed: {', '.join(sub_fails)}")

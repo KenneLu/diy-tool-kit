@@ -236,13 +236,16 @@ class TestPackageReleaseAndRehearsal(unittest.TestCase):
              mock.patch.object(pf, "_find_template_script", return_value=None), \
              mock.patch.object(pf, "check_head_pushed", return_value=(True, "synced")), \
              mock.patch.object(pf, "check_remote_ci_green", return_value=(True, "green")), \
-             mock.patch.object(pf, "check_remote_tag_absent", side_effect=AssertionError("should not check tag in --pre-bump")):
+             mock.patch.object(pf, "check_remote_tag_absent", side_effect=AssertionError("should not check tag in --pre-bump")), \
+             mock.patch.object(reh, "run_tier1_automated", return_value=(True, [])) as mock_reh:
             rc = pf.main([
                 "--tool-dir", str(td),
-                "--skip-build", "--skip-rehearsal", "--no-pe-check",
+                "--skip-build", "--no-pe-check", "--no-smoke",
                 "--check-remote-ci", "--pre-bump",
             ])
         self.assertEqual(rc, 0)
+        self.assertEqual(mock_reh.call_count, 1)
+        self.assertIs(mock_reh.call_args.kwargs.get("verify_pe"), False)
 
 
 if __name__ == "__main__":
