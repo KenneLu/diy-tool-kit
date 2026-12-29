@@ -47,6 +47,7 @@ if str(_TPL_ROOT) not in sys.path:
 
 from build_release import package_release as _pkg  # noqa: E402
 import temp_kit  # noqa: E402
+from temp_kit import temp_kit as _tk_mod  # noqa: E402
 from update_helper import update_helper as _uh  # noqa: E402
 
 
@@ -293,6 +294,8 @@ def run_tier1_automated(
     old_repo = _uh.REPO
     old_preserve = _uh.UPDATE_PRESERVE_DIRS
     old_tempfile = _uh.tempfile
+    old_tk_app_id = _tk_mod.APP_ID
+    _tk_mod.APP_ID = app_id
     sandbox = temp_kit.scratch_dir("ota-rehearsal")
     try:
         base_url = server.start()
@@ -449,6 +452,7 @@ def run_tier1_automated(
         _uh._PUBLISHED["ready"] = None
         _uh._PUBLISHED["pending_cmd"] = None
         temp_kit.rmtree_cleanup(sandbox)
+        _tk_mod.APP_ID = old_tk_app_id
 
     return (not fails), fails
 
@@ -480,6 +484,8 @@ def run_tier2_interactive(
         )
         return 3
 
+    old_tk_app_id = _tk_mod.APP_ID
+    _tk_mod.APP_ID = app_id
     sandbox = temp_kit.scratch_dir("ota-interactive")
     install_dir = sandbox / "install"
     data_root = sandbox / "data"
@@ -578,6 +584,7 @@ def run_tier2_interactive(
     finally:
         server.stop()
         temp_kit.rmtree_cleanup(sandbox)
+        _tk_mod.APP_ID = old_tk_app_id
 
 
 def main(argv: list[str] | None = None) -> int:
