@@ -104,8 +104,8 @@ def _byte_hygiene_failures(root: Path) -> list:
     return out
 
 
-def _check_release_bat() -> list[str]:
-    """校验模板 `release.bat` 不含双 `v` 标签前缀且使用两步式版本解析。"""
+def _check_release_bat(base: Path) -> list[str]:
+    """校验模板 `release.bat` 静态规范并用真 `cmd.exe` 验证 `PF_EXTRA` 展开（无括号块吞参）。"""
     issues = []
     if not TPL_RELEASE_BAT.is_file():
         return ["缺少 build_release/release.bat"]
@@ -114,8 +114,44 @@ def _check_release_bat() -> list[str]:
         issues.append("release.bat 存在双前缀 v%TAG%")
     if "refs/tags/%TAG%" not in text:
         issues.append("release.bat 未使用 refs/tags/%TAG% 校验已有标签")
+    if "ls-remote --tags origin" not in text:
+        issues.append("release.bat 缺少远端标签查重（ls-remote --tags origin）")
+    if "preflight.py" not in text:
+        issues.append("release.bat 未调用 build_release/preflight.py 预检门禁")
+    if "git status --porcelain" not in text:
+        issues.append("release.bat 缺少脏工作区与未追踪文件拦截")
     if 'tokens=2 delims==' not in text or 'tokens=1' not in text:
         issues.append("release.bat 未使用两步式 VERSION 解析")
+    # 真 cmd.exe 实跑校验：抽取 release.bat 的 preflight 段落，验证 %PF_EXTRA% 非空展开
+    probe_dir = base / "release_bat_probe"
+    (probe_dir / "src" / "template" / "build_release").mkdir(parents=True)
+    (probe_dir / "src" / "template" / "build_release" / "preflight.py").write_text(
+        "import json, sys\nprint('CAPTURED_ARGS=' + json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    start_idx = text.find("if defined SKIP_PREFLIGHT goto :skip_preflight")
+    end_idx = text.find("\n:after_preflight")
+    if start_idx < 0 or end_idx < 0:
+        issues.append("release.bat 缺少 flat goto 结构的 :skip_preflight/:after_preflight 段落")
+    else:
+        snippet = (
+            "@echo off\r\n"
+            "setlocal EnableExtensions\r\n"
+            f"cd /d \"{probe_dir}\"\r\n"
+            f"set \"PY={sys.executable}\"\r\n"
+            "set \"RELEASE_LAYOUT=flat\"\r\n"
+            "set \"SKIP_PREFLIGHT=\"\r\n"
+            "set \"SKIP_CI_CHECK=1\"\r\n"
+            + text[start_idx:end_idx]
+            + "\r\n:after_preflight\r\n"
+            + "exit /b 0\r\n"
+        )
+        probe_bat = probe_dir / "probe_rel.bat"
+        probe_bat.write_bytes(snippet.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
+        proc = subprocess.run(["cmd", "/c", str(probe_bat)], capture_output=True)
+        out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        if proc.returncode != 0 or "--check-remote-ci" not in out or "--skip-ci-check" not in out or "flat" not in out:
+            issues.append(f"release.bat 真 cmd 展开 PF_EXTRA 异常: rc={proc.returncode} out={out.strip()!r}")
     return issues
 
 
@@ -130,12 +166,11 @@ def main() -> int:
     print("[%s] 字节卫生（CRLF/无TAB/纯ASCII）: %s"
           % ("PASS" if not hygiene else "FAIL", "；".join(hygiene) if hygiene else "OK"))
 
-    rel_issues = _check_release_bat()
-    failed += len(rel_issues)
-    print("[%s] release.bat 标签与解析校验: %s"
-          % ("PASS" if not rel_issues else "FAIL", "；".join(rel_issues) if rel_issues else "OK"))
-
     try:
+        rel_issues = _check_release_bat(base)
+        failed += len(rel_issues)
+        print("[%s] release.bat 标签、解析与真 cmd 展开校验: %s"
+              % ("PASS" if not rel_issues else "FAIL", "；".join(rel_issues) if rel_issues else "OK"))
         cases = (
             ("case1", "样本 1：两步式 + 行尾注释", False, False, "1.4.0"),
             ("case2", "样本 2：预置同版本目录被识别并清理重建", False, True, "1.4.0"),

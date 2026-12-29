@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: update_ui | TEMPLATE-VER: 1.2.0
-"""update_ui｜统一更新交互：下载进度弹窗 → 校验准备 → 立即更新 / 稍后更新。
+# TEMPLATE-MODULE: update_ui | TEMPLATE-VER: 1.3.0
+"""update_ui｜统一更新交互：检查更新防重入/抗勿扰反馈 + 下载进度弹窗 → 立即更新 / 稍后更新。
 
 流程（`run_download_dialog` 一次模态完成）：
 
@@ -19,6 +19,9 @@
 `screenshot_dir=` 仅用于本地视觉验收（自动截「下载中」「已完成」两态并关窗），
 自动化测试与 CI 不传该参数，避免产生真实窗口副作用。
 """
+import ctypes
+from ctypes import wintypes
+import os
 import queue
 import threading
 import time
@@ -79,60 +82,227 @@ STRINGS = {
 CHECK_STRINGS = {
     "zh": {
         "checking": "正在检查更新…",
+        "busy": "正在检查更新，请稍候…",
         "latest": "已是最新版本（{version}）",
         "newer": "发现新版本 {latest}（当前 {version}），右键菜单可下载更新",
         "failed": "检查更新失败：{error}",
+        "dialog_title": "{app} 检查更新",
+        "dialog_title_default": "检查更新",
+        "error_log_tip": "如需排查详情，可在托盘菜单打开日志目录查看主日志。",
     },
     "en": {
         "checking": "Checking for updates…",
+        "busy": "Already checking for updates, please wait…",
         "latest": "Already on the latest version ({version})",
         "newer": "New version {latest} available (current {version}); download it from the right-click menu",
         "failed": "Update check failed: {error}",
+        "dialog_title": "{app} Update Check",
+        "dialog_title_default": "Update Check",
+        "error_log_tip": "For details, open the log folder from the tray menu to check the main log.",
     },
 }
 
+_CHECK_FLOW_LOCK = threading.Lock()
+_CHECK_FLOW_RUNNING = False
+_NATIVE_DIALOG_LOCK = threading.Lock()
+_QUNS_ACCEPTS_NOTIFICATIONS = 5
 
-def run_check_flow(check, notify, version, *, lang="zh", delay=1.0, on_result=None, log=print):
-    """统一「检查更新」消息流程（模板正本 1.1.0，四工具同一套）。
 
-    点击检查后**立即**发一条「正在检查更新…」消息，等 ``delay`` 秒（默认 1s，避免
-    两条消息贴太快看不清）再真正调用 ``check()``，然后按结果再发一条消息：
-    已是最新 / 发现新版本 / 检查失败。整个过程在后台线程执行，工具只提供 ``notify(message)``
-    与 ``check() -> {"newer","latest","error"}``（以及可选 ``on_result`` 用于刷新菜单状态）。
+def dialogs_suppressed() -> bool:
+    """自动化测试/无头环境统一起用静默开关：`DIY_TOOL_NO_DIALOG=1`。"""
+    return os.environ.get("DIY_TOOL_NO_DIALOG", "").strip().lower() in ("1", "true", "yes")
 
-    为什么放在模板：检查更新的**交互形态**（消息、节奏、文案）必须四个工具一致；
-    查询本身仍在 ``update_helper.check_update``，下载/替换在 update_helper，弹窗在
-    ``run_download_dialog``——本函数只负责“检查这一段的消息编排”。
+
+def user_notification_quiet() -> bool:
+    """探测 Windows 专注助手/勿扰/全屏演示态（私有 WinDLL + 64 位显式签名，不污染全局 ctypes.windll）。
+
+    返回 True 表示系统通知气泡当前可能被静默拦截；非 Windows 或探测失败按 False 放行。
     """
+    if os.name != "nt":
+        return False
+    try:
+        shell32 = ctypes.WinDLL("shell32")
+        shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+        state = ctypes.c_int(0)
+        hr = shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        if hr == 0:
+            return int(state.value) != _QUNS_ACCEPTS_NOTIFICATIONS
+    except Exception:
+        pass
+    return False
+
+
+def _show_native_dialog(title: str, message: str, kind: str = "info", log=print) -> bool:
+    """后台线程安全的原生 Win32 提示框兜底（绝不触碰 Tk 解释器，带单飞锁与 64 位显式签名）。"""
+    if os.name != "nt" or dialogs_suppressed():
+        return False
+    if not _NATIVE_DIALOG_LOCK.acquire(blocking=False):
+        return False
+    try:
+        u32 = ctypes.WinDLL("user32")
+        u32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+        u32.MessageBoxW.restype = ctypes.c_int
+        icon_flag = 0x30 if kind == "error" else 0x40   # MB_ICONWARNING / MB_ICONINFORMATION
+        flags = 0x0 | icon_flag | 0x00010000            # MB_OK | icon | MB_SETFOREGROUND
+        u32.MessageBoxW(None, str(message), str(title), flags)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log("update check native dialog failed:", exc)
+        return False
+    finally:
+        _NATIVE_DIALOG_LOCK.release()
+
+
+def run_check_flow(check, notify, version, *, lang="zh", delay=0.0, slow_hint_after=0.8,
+                   on_result=None, on_dialog=None, app_name="",
+                   dialog_on_error=True, dialog_on_quiet=True, log=print):
+    """统一「检查更新」消息流程（模板正本 1.3.0，五工具同一套，完全向后兼容旧签名）。
+
+    相比 1.1.0 的核心加固：
+    1. 进程级单飞防重入锁：检查进行中再次点击不再并发叠起线程，避免刷爆 GitHub 匿名配额；
+    2. 去掉无条件先发“检查中”再硬睡 1 秒的双气泡节流自杀：默认 `delay=0.0` 直查，仅当查询
+       耗时超过 `slow_hint_after`（默认 0.8s）时才补发“正在检查更新…”，快速查询只发 1 条结果；
+    3. 分级必达反馈：失败/限频/鉴权错误默认经可见弹窗提示（关闭通知横幅时 `SHQueryUserNotificationState`
+       仍为 5，纯气泡必被吞）；成功态默认气泡，仅在勿扰态或 `notify()` 显式返回 `False` 时兜底弹窗；
+    4. 线程安全边界：优先调用调用方提供的 `on_dialog(title, message, kind)` 封送回唯一 Tk 主线程；
+       未提供时安全兜底私有 `MessageBoxW`（不触碰 Tk 解释器）；自动化测试可设 `DIY_TOOL_NO_DIALOG=1` 静默；
+    5. 结果与失败摘要统一记入 `log`，便于问题排查。
+    """
+    global _CHECK_FLOW_RUNNING
     strings = CHECK_STRINGS.get(lang) or CHECK_STRINGS["zh"]
 
-    def worker():
-        try:
-            notify(strings["checking"])
-        except Exception as exc:  # noqa: BLE001
-            log("update check notify failed:", exc)
-        time.sleep(max(0.0, float(delay)))
-        try:
-            result = check() or {}
-        except Exception as exc:  # noqa: BLE001
-            result = {"newer": False, "latest": "", "error": str(exc)}
-        if result.get("error"):
-            message = strings["failed"].format(error=result["error"])
-        elif result.get("newer"):
-            message = strings["newer"].format(latest=result.get("latest", ""), version=version)
+    with _CHECK_FLOW_LOCK:
+        if _CHECK_FLOW_RUNNING:
+            already_running = True
         else:
-            message = strings["latest"].format(version=version)
+            already_running = False
+            _CHECK_FLOW_RUNNING = True
+
+    if already_running:
+        log("update check skipped: already in progress")
         try:
-            notify(message)
+            notify(strings["busy"])
         except Exception as exc:  # noqa: BLE001
             log("update check notify failed:", exc)
-        if on_result is not None:
-            try:
-                on_result(result)
-            except Exception as exc:  # noqa: BLE001
-                log("update check on_result failed:", exc)
+        return False
 
-    threading.Thread(target=worker, name="update-check", daemon=True).start()
+    def worker():
+        global _CHECK_FLOW_RUNNING
+        hint_timer = None
+        done_event = threading.Event()
+        notify_lock = threading.Lock()
+        result = {}
+        try:
+            wait_s = max(0.0, float(delay))
+            if wait_s > 0.0:
+                with notify_lock:
+                    try:
+                        notify(strings["checking"])
+                    except Exception as exc:  # noqa: BLE001
+                        log("update check notify failed:", exc)
+                time.sleep(wait_s)
+            elif slow_hint_after and float(slow_hint_after) > 0.0:
+                def _send_slow_hint():
+                    with notify_lock:
+                        if done_event.is_set():
+                            return
+                        try:
+                            notify(strings["checking"])
+                        except Exception as exc:  # noqa: BLE001
+                            log("update check slow-hint notify failed:", exc)
+
+                hint_timer = threading.Timer(float(slow_hint_after), _send_slow_hint)
+                hint_timer.daemon = True
+                hint_timer.start()
+
+            try:
+                result = check() or {}
+            except Exception as exc:  # noqa: BLE001
+                result = {"newer": False, "latest": "", "error": str(exc), "error_kind": "exception"}
+            finally:
+                done_event.set()
+                if hint_timer is not None:
+                    hint_timer.cancel()
+
+            is_error = bool(result.get("error"))
+            is_newer = (not is_error) and bool(result.get("newer"))
+            if is_error:
+                kind = "error"
+                message = strings["failed"].format(error=result["error"])
+                log(
+                    "update check failed:",
+                    result.get("error_kind") or "error",
+                    result.get("error"),
+                )
+            elif is_newer:
+                kind = "newer"
+                message = strings["newer"].format(
+                    latest=result.get("latest", ""), version=version
+                )
+                log("update check found newer:", result.get("latest", ""), "current:", version)
+            else:
+                kind = "latest"
+                message = strings["latest"].format(version=version)
+                log("update check ok: latest", version)
+
+            delivered = True
+            with notify_lock:
+                try:
+                    ret = notify(message)
+                    if ret is False:
+                        delivered = False
+                except Exception as exc:  # noqa: BLE001
+                    delivered = False
+                    log("update check notify failed:", exc)
+
+            # 先回调 on_result（例如刷新托盘解锁「立即更新」菜单），再弹可能阻塞的提示框
+            if on_result is not None:
+                try:
+                    on_result(result)
+                except Exception as exc:  # noqa: BLE001
+                    log("update check on_result failed:", exc)
+
+            need_dialog = False
+            if is_error and dialog_on_error:
+                need_dialog = True
+            elif dialog_on_quiet and ((not delivered) or user_notification_quiet()):
+                need_dialog = True
+
+            if need_dialog and not dialogs_suppressed():
+                title = (
+                    strings["dialog_title"].format(app=app_name)
+                    if app_name
+                    else strings["dialog_title_default"]
+                )
+                dialog_msg = (
+                    f"{message}\n\n{strings['error_log_tip']}"
+                    if is_error
+                    else message
+                )
+                if on_dialog is not None:
+                    try:
+                        on_dialog(title, dialog_msg, kind)
+                    except Exception as exc:  # noqa: BLE001
+                        log("update check on_dialog failed:", exc)
+                        _show_native_dialog(title, dialog_msg, kind=kind, log=log)
+                else:
+                    _show_native_dialog(title, dialog_msg, kind=kind, log=log)
+        finally:
+            done_event.set()
+            if hint_timer is not None:
+                hint_timer.cancel()
+            with _CHECK_FLOW_LOCK:
+                _CHECK_FLOW_RUNNING = False
+
+    try:
+        threading.Thread(target=worker, name="update-check", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        with _CHECK_FLOW_LOCK:
+            _CHECK_FLOW_RUNNING = False
+        log("update check thread start failed:", exc)
+        return False
+    return True
 
 
 def _mb(num):

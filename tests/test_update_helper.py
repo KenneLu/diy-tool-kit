@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """update_helper 隔离单元测试：Zip Slip、快照失败拦截、防重入锁、编码、多语言与清扫。"""
+import email.message
 import hashlib
+import io
+import json
 import os
 import stat
 import subprocess
@@ -9,6 +12,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.error
 import unittest
 import zipfile
 from pathlib import Path
@@ -43,10 +47,12 @@ class TestUpdateHelper(unittest.TestCase):
         self.root = Path(self._tmp.name)
         uh._PUBLISHED["ready"] = None
         uh._PUBLISHED["pending_cmd"] = None
+        uh.reset_check_cache()
 
     def tearDown(self):
         uh._PUBLISHED["ready"] = None
         uh._PUBLISHED["pending_cmd"] = None
+        uh.reset_check_cache()
         self._tmp.cleanup()
 
     def test_zip_slip_traversal_absolute_and_symlink_blocked(self):
@@ -399,6 +405,182 @@ class TestUpdateHelper(unittest.TestCase):
         self.assertTrue((inst2 / "user-models" / "keep.bin").is_file())
         self.assertTrue((inst2 / "old.txt").is_file())
         self.assertFalse((inst2 / "partial_new.txt").exists())
+
+    def test_loopback_base_url_strict_fail_closed_and_redirect_guard(self):
+        self.assertIsNone(uh.resolve_update_base_url(""))
+        self.assertEqual(uh.resolve_update_base_url("http://127.0.0.1:18080/"), "http://127.0.0.1:18080")
+        self.assertEqual(uh.resolve_update_base_url("http://[::1]:18081"), "http://[::1]:18081")
+
+        env_key = uh.update_base_url_env_name()
+        with mock.patch.dict(os.environ, {env_key: "http://127.0.0.1:19999"}):
+            self.assertEqual(uh.resolve_update_base_url(), "http://127.0.0.1:19999")
+
+        bad_urls = (
+            "http://localhost:8080",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.1",
+            "http://127.0.0.2:8080",
+            "http://example.com:8080",
+            "file:///C:/temp/release.zip",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080/subpath",
+            "http://127.0.0.1:8080?x=1",
+            "http://127.0.0.1:8080#frag",
+            "http://127.0.0.1:99999",
+        )
+        for bad in bad_urls:
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                uh.resolve_update_base_url(bad)
+
+        handler = uh._LoopbackOnlyRedirectHandler()
+        req = uh.urllib.request.Request("http://127.0.0.1:8080/repos/a/b/releases/latest")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/x.zip")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://localhost:8080/x.zip")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, r"/\evil.com/x.zip")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8080/bad\r\nHeader: x")
+        ok_req = handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8080/next")
+        self.assertEqual(ok_req.full_url, "http://127.0.0.1:8080/next")
+
+    def test_http_error_classification_etag_cooldown_and_web_fallback(self):
+        def _hdrs(pairs: dict[str, str]):
+            msg = email.message.Message()
+            for k, v in pairs.items():
+                msg[k] = v
+            return msg
+
+        # 1) 403 配额耗尽（含远未来 X-RateLimit-Reset 钳位到 3600s）
+        now = time.time()
+        err_rl = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/releases/latest",
+            403, "Forbidden",
+            _hdrs({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(now + 99999))}),
+            io.BytesIO(b""),
+        )
+        info_rl = uh.classify_http_error(err_rl, now=now)
+        self.assertEqual(info_rl["error_kind"], "rate_limit")
+        self.assertEqual(info_rl["retry_after_s"], uh._MAX_COOLDOWN_S)
+        hint_rl_zh = uh.http_error_hint(err_rl, lang="zh")
+        self.assertIn("配额", hint_rl_zh)
+        self.assertIn("请在约", hint_rl_zh)
+        self.assertNotIn("请约", hint_rl_zh)
+
+        # 2) 非配额 403 -> forbidden；401 -> auth；404 -> not_found
+        err_fb = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/releases/latest",
+            403, "Forbidden",
+            _hdrs({"X-RateLimit-Remaining": "42"}),
+            io.BytesIO(b""),
+        )
+        self.assertEqual(uh.classify_http_error(err_fb)["error_kind"], "forbidden")
+        self.assertIn("403", uh.http_error_hint(err_fb, lang="zh"))
+
+        err_401 = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/releases/latest",
+            401, "Unauthorized", _hdrs({}), io.BytesIO(b""),
+        )
+        self.assertEqual(uh.classify_http_error(err_401)["error_kind"], "auth")
+        self.assertIn("401", uh.http_error_hint(err_401, lang="en"))
+
+        err_404 = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/releases/latest",
+            404, "Not Found", _hdrs({}), io.BytesIO(b""),
+        )
+        self.assertEqual(uh.classify_http_error(err_404)["error_kind"], "not_found")
+        self.assertIn("not found", uh.http_error_hint(err_404, lang="en").lower())
+
+        # 3) ETag -> 第二次请求携带 If-None-Match 且 304 复用缓存不报错
+        seen_headers = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes, hdrs: dict[str, str]):
+                self._body = body
+                self.headers = _hdrs(hdrs)
+            def read(self):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        call_idx = {"n": 0}
+        def fake_urlopen(req, timeout=8.0, loopback=False):
+            call_idx["n"] += 1
+            seen_headers.append(dict(req.header_items()))
+            if call_idx["n"] == 1:
+                return _FakeResp(json.dumps({"tag_name": "v2.0.0"}).encode("utf-8"), {"ETag": '"etag-abc"'})
+            raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", _hdrs({}), io.BytesIO(b""))
+
+        with mock.patch.object(uh, "_urlopen", side_effect=fake_urlopen):
+            r1 = uh.check_update("1.0.0", force=True, repo="o/r")
+            self.assertEqual(r1["latest"], "2.0.0")
+            self.assertTrue(r1["newer"])
+            r2 = uh.check_update("1.0.0", force=True, repo="o/r")
+            self.assertEqual(r2["latest"], "2.0.0")
+            self.assertEqual(r2["error"], "")
+            self.assertEqual(seen_headers[1].get("If-none-match"), '"etag-abc"')
+
+        # 4) 限频时公开网页 302 跳转兜底成功
+        uh.reset_check_cache()
+        logs = []
+        with mock.patch.object(uh, "_urlopen", side_effect=err_rl), \
+             mock.patch.object(uh, "_check_update_via_web_redirect", return_value="3.1.0"):
+            r_web = uh.check_update("1.0.0", force=True, repo="o/r", log=lambda *a: logs.append(" ".join(map(str, a))))
+        self.assertEqual(r_web["error"], "")
+        self.assertEqual(r_web["latest"], "3.1.0")
+        self.assertTrue(r_web["newer"])
+        self.assertTrue(any("web redirect" in x for x in logs))
+
+        # 5) 网页兜底也失败 -> 进入本地精确冷却，第二次 force=True 不再打外网
+        uh.reset_check_cache()
+        err_429 = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/releases/latest",
+            429, "Too Many Requests",
+            _hdrs({"Retry-After": "120"}),
+            io.BytesIO(b""),
+        )
+        net_calls = {"n": 0}
+        def counting_fail(*a, **k):
+            net_calls["n"] += 1
+            raise err_429
+
+        with mock.patch.object(uh, "_urlopen", side_effect=counting_fail), \
+             mock.patch.object(uh, "_check_update_via_web_redirect", return_value=""):
+            r_fail = uh.check_update("1.0.0", force=True, repo="o/r", lang="zh")
+            self.assertEqual(r_fail["error_kind"], "rate_limit")
+            self.assertEqual(r_fail["http_status"], 429)
+            self.assertFalse(r_fail["from_cooldown"])
+            self.assertEqual(net_calls["n"], 1)
+
+            r_cd = uh.check_update("1.0.0", force=True, repo="o/r", lang="zh")
+            self.assertTrue(r_cd["from_cooldown"])
+            self.assertEqual(r_cd["error_kind"], "rate_limit")
+            self.assertIn("冷却", r_cd["error"])
+            self.assertEqual(net_calls["n"], 1, "冷却期内不得再次请求 GitHub")
+
+        # 6) HTTPError 响应流在 check_update 与 _check_update_via_web_redirect 后必须显式 close()
+        uh.reset_check_cache()
+        fp1 = io.BytesIO(b"rate limited")
+        err_close = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r/releases/latest",
+            403, "Forbidden", _hdrs({"X-RateLimit-Remaining": "0"}), fp1,
+        )
+        fp2 = io.BytesIO(b"redirect")
+        err_redir = urllib.error.HTTPError(
+            "https://github.com/o/r/releases/latest",
+            302, "Found", _hdrs({"Location": "https://github.com/o/r/releases/tag/v4.0.0"}), fp2,
+        )
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = err_redir
+        with mock.patch.object(uh, "_urlopen", side_effect=err_close), \
+             mock.patch.object(uh.urllib.request, "build_opener", return_value=fake_opener):
+            r_closed = uh.check_update("1.0.0", force=True, repo="o/r")
+        self.assertEqual(r_closed["latest"], "4.0.0")
+        self.assertTrue(fp1.closed, "check_update 必须关闭 HTTPError 响应句柄")
+        self.assertTrue(fp2.closed, "_check_update_via_web_redirect 必须关闭 HTTPError 响应句柄")
 
 
 if __name__ == "__main__":

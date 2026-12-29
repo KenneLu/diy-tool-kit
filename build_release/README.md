@@ -5,7 +5,9 @@
 提供统一的本地构建脚本与 GitHub Actions 工作流脚手架：
 
 1. **`build.bat`**：按「编译检查 → 模板一致性检查 → 单元测试 → 本地 OTA 验收 → PyInstaller 打包 → 交付物核对 → 冻结冒烟」顺序执行，每一步失败均返回非 0；
-2. **`release.bat` + `workflows/`**：`release.bat` 校验并推送 `v<semver>` 标签；`release.yml` 在干净检出上构建、生成 zip 与 `.sha256` 并发布 GitHub Release；`tests.yml` 对每次 push 与 PR 自动执行全量测试与本地 OTA 验收。手动触发 `workflow_dispatch` 只上传工件不发布 Release。
+2. **`package_release.py`（单源打包与门禁）**：纯标准库确定性组装 `.zip` 与 `.sha256`（支持 `--layout nested|flat` 与 `--forbid-glob` 禁带文件检查），同源调用 `update_helper` 布局/Zip Slip 校验并用 `version.dll` 核验 PE `FileVersion`，本地预检与远端 `release.yml` 调同一份脚本，杜绝双轨漂移；
+3. **`preflight.py`（发版前本地同源预检）**：一键校验干净工作区、模板子模块远端可达、`sync_check` + `repo_gate`、英文区域（`en_US.UTF-8`）构建、单源打包门禁、第一档本地真包 OTA 预演，以及可选的远端 `HEAD` CI 绿灯与远端 Tag 查重；
+4. **`release.bat` + `workflows/`**：`release.bat` 默认执行脏工作区/未追踪文件拦截、上游同步校验、本地与远端 Tag 查重、调用 `preflight.py --check-remote-ci` 确认本地预检与远端 CI 全绿后再打推 `v<semver>`（提供 `--dry-run` / `--skip-preflight` / `--skip-ci-check` 显式开关）；`release.yml` 支持手动 `workflow_dispatch` 免 Tag 远端预构建上传产物，仅在推送 `v*` 标签时正式发布 GitHub Release。
 
 ## 版本解析与递增规则
 

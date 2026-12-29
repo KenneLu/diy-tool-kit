@@ -4,8 +4,8 @@
 
 提供完整的三段式在线更新机制：
 
-1. **查**：查询 GitHub Releases 最新版本（进程内 24 小时节流），翻译 403/429 匿名配额提示；
-2. **下**：下载发布压缩包与 `.sha256` 校验文件（缺失或不匹配即中止）、进程内防重入锁、清空解包目录并做 Zip Slip 越界校验、按内容解析唯一包根；
+1. **查**：查询 GitHub Releases 最新版本（进程内 24 小时节流 + `ETag` 304 免扣配额 + 公开 `releases/latest` 网页 302 跳转兜底），精细区分 `403`/`429` 限频（解析 `X-RateLimit-Reset`/`Retry-After` 换算本地重试时刻并冷却短路）、`401` 鉴权、`403` 拒绝与 `404` 缺失，支持脱敏主日志；
+2. **下**：下载发布压缩包与 `.sha256` 校验文件（缺失或不匹配即中止）、进程内防重入锁、清空解包目录并做 Zip Slip 越界校验、按内容解析唯一包根；支持严格 Fail-Closed 纯数字回环本地测试源（仅 `http://127.0.0.1:<port>` 与 `http://[::1]:<port>`，拒绝 `localhost`/外网/跨主机重定向并强制绕过系统代理）；
 3. **换**：生成一次性替换脚本（等待旧进程退出 → 静置释放映像 → 快照校验 → `robocopy /e /purge` 覆盖 → 失败自动从快照回滚并写入 `update.failed` 标记 → 拉起新版本 → 清理暂存与脚本自删）。
 
 ## 包根解析与发布布局
@@ -26,8 +26,10 @@
 | 符号 | 说明 |
 |---|---|
 | `is_frozen_install()` | 返回当前是否以打包冻结态运行 |
-| `check_update(current_version, force=False, repo=None, lang=None)` | 节流检查最新版本，返回 `dict(latest, current, newer, error)` 并更新 `update_ready()`；错误提示跟随 `lang` 或当前 `i18n` 语言 |
-| `download_and_prepare(latest, target_dir, update_dir, log=…, backup_dir=None, snapshot_dir=None, repo=None, exe_name=None, progress=None, require_frozen=False, lang=None, preserve_dirs=None)` | 校验下载、安全解压并生成替换脚本；带进程内防重入锁、打包态可选守卫、`.temp-kit-staging` 标记与可选保留目录白名单（缺省读 `UPDATE_PRESERVE_DIRS`） |
+| `check_update(current_version, force=False, repo=None, lang=None, *, log=None, base_url=None, allow_web_fallback=True)` | 节流检查最新版本（支持 `ETag`、公开网页跳转兜底、限频冷却短路与本地数字回环源），返回兼容四键并增量提供 `error_kind` / `http_status` / `retry_after_s` / `reset_at` / `from_cooldown` |
+| `download_and_prepare(latest, target_dir, update_dir, log=…, backup_dir=None, snapshot_dir=None, repo=None, exe_name=None, progress=None, require_frozen=False, lang=None, preserve_dirs=None, *, base_url=None)` | 校验下载、安全解压并生成替换脚本；带进程内防重入锁、打包态可选守卫、`.temp-kit-staging` 标记、可选保留目录白名单与严格 Fail-Closed 回环测试源 |
+| `resolve_update_base_url(base_url=None)` / `update_base_url_env_name()` | 校验并规整本地纯数字回环测试源（仅 `127.0.0.1` / `[::1]`，拒绝非回环与 `localhost`） |
+| `classify_http_error(exc, now=None)` / `reset_check_cache()` | 结构化 HTTP 错误分类（兼容无 `headers` 单测桩）与进程内检查缓存/冷却重置 |
 | `resolve_staged_dir(update_dir, exe_name=None)` | 按内容解析解压包根的纯函数 |
 | `update_ready()` / `pending_cmd()` | 读取最新可用版本号或待执行替换脚本路径的访问器 |
 | `launch_pending_cmd(cmd=None, log=…)` | 以全路径 `%SystemRoot%\System32\cmd.exe` 和 `CREATE_NO_WINDOW` 无窗口拉起替换脚本 |
@@ -51,4 +53,4 @@
 2. 启动期先执行 `sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])`，再调用 `pop_failed_update_note(UPDATE_DIR, log=log)` 提示上次失败结果；
 3. 配合 `update_ui.run_check_flow` 与 `update_ui.run_download_dialog` 提供统一交互，下载调用传入 `target_dir=APP_DIR`（就地运行目录）与 `require_frozen=True`；
 4. 退出收尾处调用 `launch_pending_cmd(log=log)`；
-5. 构建与 CI 运行 `python src/template/ota_test/run_local_ota_test.py --app-id <APP_ID>` 完成本地端到端验收。
+5. 构建与 CI 运行 `python src/template/ota_test/run_local_ota_test.py --app-id <APP_ID>` 完成接缝验收，发版前经 `build_release/package_release.py` 打包并运行 `ota_test/run_local_ota_rehearsal.py` 完成真实候选包本地回环预演。

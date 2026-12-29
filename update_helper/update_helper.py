@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: update_helper | TEMPLATE-VER: 1.7.0
+# TEMPLATE-MODULE: update_helper | TEMPLATE-VER: 1.8.0
 """update_helper｜在线更新三段式：查（GitHub Releases）→ 下（zip + sha256）→ 换（退出后铺目录并重启）。
 
 核心设计边界：
@@ -8,8 +8,11 @@
   * 解压前清空 `package/` 目录并逐项校验 Zip Slip 路径越界，防止残留旧文件或恶意成员污染；
   * 替换脚本先对当前安装目录做快照并校验 `robocopy` 返回码（`>= 8` 立即中止），
     绝不在无有效回退快照时执行 `/purge`；替换失败时从快照回铺并写入 `update.failed` 标记；
-  * 进程内使用非阻塞互斥锁防止并发重复触发下载写同一暂存目录，并支持打包态守卫与自定义暂存清扫。
+  * 进程内使用非阻塞互斥锁防止并发重复触发下载写同一暂存目录，并支持打包态守卫与自定义暂存清扫；
+  * 支持严格 Fail-Closed 本地纯数字回环测试源（仅 `127.0.0.1` / `[::1]`，禁重定向逃逸并绕过系统代理）；
+  * 检查更新支持 `ETag`（304 免配额）、公开网页 302 跳转兜底、精细错误分类、`X-RateLimit-Reset` / `Retry-After` 精确冷却与脱敏日志。
 """
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -20,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -52,7 +56,11 @@ UPDATE_WAIT_BUDGET_S = UPDATE_WAIT_LIMIT * UPDATE_WAIT_TICK_MS // 1000
 TEMP_PREFIX = f"{APP_ID}-update"
 FAILED_MARKER_NAME = "update.failed"
 
-_STATE = {"checked_for": "", "latest": "", "at": 0.0}
+_STATE = {"checked_for": "", "latest": "", "at": 0.0, "etag": "", "repo": ""}
+_RATE_LIMIT = {"until": 0.0, "repo": "", "http_status": 0, "reset_at": 0.0}
+_CHECK_LOCK = threading.Lock()
+_MAX_COOLDOWN_S = 3600
+_DEFAULT_RATE_LIMIT_COOLDOWN_S = 60
 _PUBLISHED = {
     "ready": None,        # 有新版时的版本号；None 表示无可用更新
     "pending_cmd": None,  # 已就绪的一次性替换脚本路径；None 表示无待执行脚本
@@ -65,6 +73,15 @@ _MESSAGES = {
             "（这是 GitHub 的匿名访问配额，同一网络下的其他工具也会消耗它；"
             "过几分钟再试即可，不是配置问题）"
         ),
+        "rate_limit_hint_retry": (
+            "（GitHub 匿名配额已用尽，同一网络下的其他工具也会共享配额；请{retry}，不是配置问题）"
+        ),
+        "rate_limit_cooldown": "GitHub 匿名配额冷却中，请{retry}（已本地拦截，避免重复消耗配额）",
+        "retry_minutes": "在约 {minutes} 分钟后（{clock} 左右）重试",
+        "retry_seconds": "在约 {seconds} 秒后重试",
+        "auth_hint": "（GitHub 返回 401 鉴权失败，请检查网络代理或环境凭据配置）",
+        "forbidden_hint": "（GitHub 返回 403 拒绝访问，请检查仓库权限或网络代理拦截）",
+        "not_found_hint": "（未找到对应仓库或正式 Release，请确认仓库名与发布页状态）",
         "sha_missing": "校验更新包失败：发布页缺少 .sha256 校验文件，已中止更新（无法校验完整性）",
         "sha_download_missing": "发布页缺少 {stem}.zip.sha256 校验文件，已中止更新（无法校验完整性）：{exc}",
         "sha_mismatch": "更新包校验失败：sha256 对不上（期望 {wanted}…，实际 {actual}…）",
@@ -79,6 +96,16 @@ _MESSAGES = {
             " (GitHub anonymous rate limit, shared across tools on the same network; "
             "retry in a few minutes — this is not a configuration issue)"
         ),
+        "rate_limit_hint_retry": (
+            " (GitHub anonymous rate limit reached, shared across tools on the same network; "
+            "{retry} — this is not a configuration issue)"
+        ),
+        "rate_limit_cooldown": "GitHub rate limit cooldown active; {retry} (skipped network call to save quota)",
+        "retry_minutes": "retry in ~{minutes} min (around {clock})",
+        "retry_seconds": "retry in ~{seconds}s",
+        "auth_hint": " (GitHub returned 401 Unauthorized; check network proxy or credential settings)",
+        "forbidden_hint": " (GitHub returned 403 Forbidden; check repository access or proxy filtering)",
+        "not_found_hint": " (Repository or published release not found; check update_repo and Releases)",
         "sha_missing": "Update verification failed: missing .sha256 checksum file on release; aborted",
         "sha_download_missing": "Release is missing {stem}.zip.sha256 checksum file; aborted: {exc}",
         "sha_mismatch": "Update checksum mismatch (expected {wanted}..., got {actual}...)",
@@ -332,11 +359,251 @@ def launch_pending_cmd(cmd=None, log=lambda *a: None):
     log("pending update launched:", str(cmd))
     return True
 
-def http_error_hint(exc, lang=None):
-    """将 GitHub 匿名配额错误（403/429）转换为可行动提示，其余返回空串。"""
-    if getattr(exc, "code", None) in (403, 429):
-        return _msg("rate_limit_hint", lang=lang)
+def update_base_url_env_name(app_id=None) -> str:
+    """派生本地回环测试源环境变量名：`<APP_ID_UC>_UPDATE_BASE_URL`。"""
+    aid = str(app_id or APP_ID or "app").upper().replace("-", "_")
+    return f"{aid}_UPDATE_BASE_URL"
+
+
+def resolve_update_base_url(base_url=None) -> str | None:
+    """校验并规整本地回环测试源地址（严格 Fail-Closed）。
+
+    仅允许纯数字回环 `http://127.0.0.1:<port>` 与 `http://[::1]:<port>`（拒绝 `localhost`、
+    外网主机、`file://`、带认证信息/查询参数/锚点或非空子路径），未配置返回 `None`。
+    """
+    raw = os.environ.get(update_base_url_env_name(), "") if base_url is None else str(base_url)
+    raw = raw.strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "http":
+        raise ValueError(f"update base_url must use http loopback, got scheme={parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("update base_url must not contain userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError("update base_url must not contain query or fragment")
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"update base_url must not contain a path: {parsed.path!r}")
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "::1"):
+        raise ValueError(
+            f"update base_url must be numeric loopback 127.0.0.1 or ::1 (got {host!r})"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in update base_url: {raw!r}") from exc
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError(f"update base_url requires explicit port 1..65535: {raw!r}")
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
+def _is_loopback_target_url(url: str) -> bool:
+    raw = str(url or "")
+    if not raw or any(ch in raw for ch in ("\\", "\r", "\n", "\t", " ")):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        return (
+            parsed.scheme.lower() == "http"
+            and parsed.username is None
+            and parsed.password is None
+            and host in ("127.0.0.1", "::1")
+            and port is not None
+            and 1 <= port <= 65535
+        )
+    except ValueError:
+        return False
+
+
+class _LoopbackOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """本地回环测试源专用重定向拦截器：禁止 3xx 跳出数字回环主机。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl or ""))
+        if not _is_loopback_target_url(resolved):
+            raise urllib.error.URLError(
+                f"blocked non-loopback redirect from loopback feed: {resolved}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """捕获 3xx 跳转头而不自动跟随，用于公开网页 releases/latest 取版本号兜底。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen(req, timeout=8.0, *, loopback=False):
+    if loopback:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _LoopbackOnlyRedirectHandler(),
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _header_get(headers, name: str) -> str:
+    if headers is None:
+        return ""
+    try:
+        val = headers.get(name)
+        if val is not None:
+            return str(val).strip()
+        low = name.lower()
+        for k in headers.keys():
+            if str(k).lower() == low:
+                return str(headers.get(k) or "").strip()
+    except Exception:
+        pass
     return ""
+
+
+def _format_retry_phrase(retry_after_s: int, reset_at: float = 0.0, lang=None) -> str:
+    sec = max(1, int(retry_after_s or 0))
+    if sec >= 60:
+        minutes = max(1, (sec + 59) // 60)
+        ts = reset_at if reset_at and reset_at > 0 else (time.time() + sec)
+        clock = datetime.fromtimestamp(ts).strftime("%H:%M")
+        return _msg("retry_minutes", lang=lang, minutes=minutes, clock=clock)
+    return _msg("retry_seconds", lang=lang, seconds=sec)
+
+
+def classify_http_error(exc, now=None) -> dict:
+    """将更新检查异常分类为结构化字典，兼容无 `headers` 的轻量单测桩。"""
+    now_ts = time.time() if now is None else float(now)
+    code = getattr(exc, "code", None)
+    try:
+        http_status = int(code) if code is not None else 0
+    except (TypeError, ValueError):
+        http_status = 0
+    headers = getattr(exc, "headers", None)
+    remaining = _header_get(headers, "X-RateLimit-Remaining")
+    reset_raw = _header_get(headers, "X-RateLimit-Reset")
+    retry_raw = _header_get(headers, "Retry-After")
+
+    retry_after_s = 0
+    reset_at = 0.0
+    if retry_raw:
+        try:
+            retry_after_s = max(1, min(_MAX_COOLDOWN_S, int(float(retry_raw))))
+            reset_at = now_ts + retry_after_s
+        except (TypeError, ValueError):
+            retry_after_s = 0
+    if not retry_after_s and reset_raw:
+        try:
+            reset_epoch = float(reset_raw)
+            delta = int(round(reset_epoch - now_ts))
+            if delta > 0:
+                retry_after_s = max(1, min(_MAX_COOLDOWN_S, delta))
+                reset_at = now_ts + retry_after_s
+        except (TypeError, ValueError):
+            retry_after_s = 0
+
+    has_retry_header = retry_after_s > 0
+    exc_low = str(exc or "").lower()
+    if http_status == 429:
+        kind = "rate_limit"
+    elif http_status == 403:
+        if headers is None or remaining == "0" or has_retry_header or "rate limit" in exc_low:
+            kind = "rate_limit"
+        else:
+            kind = "forbidden"
+    elif http_status == 401:
+        kind = "auth"
+    elif http_status == 404:
+        kind = "not_found"
+    elif isinstance(exc, (urllib.error.URLError, TimeoutError, OSError)):
+        kind = "network"
+    elif isinstance(exc, (ValueError, json.JSONDecodeError)):
+        kind = "invalid_response"
+    else:
+        kind = "unknown"
+
+    if kind == "rate_limit" and not retry_after_s:
+        retry_after_s = _DEFAULT_RATE_LIMIT_COOLDOWN_S
+        reset_at = now_ts + retry_after_s
+
+    return {
+        "error_kind": kind,
+        "http_status": http_status,
+        "retry_after_s": retry_after_s,
+        "reset_at": reset_at,
+        "has_retry_header": has_retry_header,
+    }
+
+
+def http_error_hint(exc, lang=None):
+    """将 GitHub 限频（403/429）、鉴权（401）、权限（403）或缺失（404）转为可行动提示。"""
+    info = classify_http_error(exc)
+    kind = info["error_kind"]
+    if kind == "rate_limit":
+        if info["has_retry_header"] and info["retry_after_s"] > 0:
+            retry = _format_retry_phrase(info["retry_after_s"], info["reset_at"], lang=lang)
+            return _msg("rate_limit_hint_retry", lang=lang, retry=retry)
+        return _msg("rate_limit_hint", lang=lang)
+    if kind == "auth":
+        return _msg("auth_hint", lang=lang)
+    if kind == "forbidden":
+        return _msg("forbidden_hint", lang=lang)
+    if kind == "not_found":
+        return _msg("not_found_hint", lang=lang)
+    return ""
+
+
+def reset_check_cache():
+    """清空进程内更新检查节流、ETag 与限频冷却缓存（供单测与显式重置使用）。"""
+    with _CHECK_LOCK:
+        _STATE.update(checked_for="", latest="", at=0.0, etag="", repo="")
+        _RATE_LIMIT.update(until=0.0, repo="", http_status=0, reset_at=0.0)
+
+
+def _check_update_via_web_redirect(target_repo: str, timeout: float = 8.0) -> str:
+    """在 GitHub API 匿名限频时，尝试经公开 `releases/latest` 302 跳转头提取最新版本号。
+
+    仅读取重定向 `Location`（不下载 HTML 正文），私有仓库或网络异常返回空串交由调用方回退原报错。
+    """
+    url = f"https://github.com/{target_repo}/releases/latest"
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(url, headers={"User-Agent": APP_ID}, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                loc = _header_get(getattr(resp, "headers", None), "Location")
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code in (301, 302, 303, 307, 308):
+                    loc = _header_get(getattr(exc, "headers", None), "Location")
+                elif exc.code == 405 and method == "HEAD":
+                    continue
+                else:
+                    return ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+        except Exception:
+            return ""
+        if not loc:
+            return ""
+        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(url, loc))
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+            return ""
+        marker = f"/{target_repo.strip('/').lower()}/releases/tag/"
+        path_low = parsed.path.lower()
+        if not path_low.startswith(marker):
+            return ""
+        tag = urllib.parse.unquote(parsed.path[len(marker):]).strip("/")
+        if tag and "/" not in tag:
+            return _tag_to_version(tag)
+        return ""
+    return ""
+
 
 def _publish(latest, current_version):
     """把一次成功的检查结果发布到模块状态，返回 newer。
@@ -347,38 +614,172 @@ def _publish(latest, current_version):
     _PUBLISHED["ready"] = latest if newer else None
     return newer
 
-def check_update(current_version, force=False, repo=None, lang=None):
-    """进程内节流检查最新版本，返回 `dict(latest, current, newer, error)`。
 
-    成功时更新 `update_ready()`；403/429 错误附带多语言配额说明。
+def _make_check_result(*, latest="", current="", newer=False, error="",
+                       error_kind="", http_status=0, retry_after_s=0,
+                       reset_at=0.0, from_cooldown=False):
+    return {
+        "latest": latest,
+        "current": current,
+        "newer": newer,
+        "error": error,
+        "error_kind": error_kind,
+        "http_status": http_status,
+        "retry_after_s": retry_after_s,
+        "reset_at": reset_at,
+        "from_cooldown": from_cooldown,
+    }
+
+
+def check_update(current_version, force=False, repo=None, lang=None,
+                 *, log=None, base_url=None, allow_web_fallback=True):
+    """进程内节流检查最新版本，返回 `dict(latest, current, newer, error, ...)`。
+
+    兼容全部既有四键调用方，并增量返回 `error_kind` / `http_status` / `retry_after_s` /
+    `reset_at` / `from_cooldown`。支持：
+    - 本地纯数字回环测试源（`base_url=` 或 `<APP_ID_UC>_UPDATE_BASE_URL`，Fail-Closed）；
+    - `ETag`（`304 Not Modified` 免扣 GitHub 匿名配额）；
+    - 限频精确冷却短路（避免冷却期内连点重复消耗共享配额）；
+    - 真实 GitHub API 限频时可选走公开 `releases/latest` 302 重定向兜底取版本号。
     """
-    if (not force and _STATE.get("checked_for") == current_version
-            and time.time() - _STATE.get("at", 0) < CHECK_INTERVAL):
-        latest = _STATE["latest"]
-        return {"latest": latest, "current": current_version,
-                "newer": _publish(latest, current_version), "error": ""}
+    target_repo = str(repo or REPO)
+    resolved_base = resolve_update_base_url(base_url)
+    is_loopback = resolved_base is not None
+    if is_loopback and log is not None:
+        log("[WARN] update check using loopback feed:", resolved_base)
+
+    now = time.time()
+    cached_etag = ""
+    cached_latest = ""
+    with _CHECK_LOCK:
+        if (not is_loopback and not force
+                and _STATE.get("checked_for") == current_version
+                and _STATE.get("repo") == target_repo
+                and now - _STATE.get("at", 0.0) < CHECK_INTERVAL):
+            latest = _STATE["latest"]
+            return _make_check_result(
+                latest=latest, current=current_version,
+                newer=_publish(latest, current_version),
+            )
+        if not is_loopback and _RATE_LIMIT.get("repo") == target_repo:
+            until = float(_RATE_LIMIT.get("until", 0.0) or 0.0)
+            if now < until:
+                rem = max(1, int(round(until - now)))
+                retry = _format_retry_phrase(rem, until, lang=lang)
+                msg = _msg("rate_limit_cooldown", lang=lang, retry=retry)
+                if log is not None:
+                    log("update check skipped (rate-limit cooldown):",
+                        f"status={_RATE_LIMIT.get('http_status', 0)} retry_after={rem}s")
+                return _make_check_result(
+                    current=current_version,
+                    error=msg,
+                    error_kind="rate_limit",
+                    http_status=int(_RATE_LIMIT.get("http_status", 0) or 0),
+                    retry_after_s=rem,
+                    reset_at=until,
+                    from_cooldown=True,
+                )
+        if not is_loopback and _STATE.get("repo") == target_repo:
+            cached_etag = str(_STATE.get("etag") or "")
+            cached_latest = str(_STATE.get("latest") or "")
+
+    api_url = (
+        f"{resolved_base}/repos/{target_repo}/releases/latest"
+        if is_loopback
+        else f"https://api.github.com/repos/{target_repo}/releases/latest"
+    )
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": APP_ID}
+    if cached_etag and cached_latest and not is_loopback:
+        headers["If-None-Match"] = cached_etag
+
     try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{repo or REPO}/releases/latest",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": APP_ID},
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        req = urllib.request.Request(api_url, headers=headers)
+        with _urlopen(req, timeout=8, loopback=is_loopback) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+            resp_etag = _header_get(getattr(resp, "headers", None), "ETag")
         latest = _tag_to_version(str(data.get("tag_name") or ""))
         if not latest:
             raise ValueError("release has no tag_name")
-        _STATE.update(checked_for=current_version, latest=latest, at=time.time())
-        return {"latest": latest, "current": current_version,
-                "newer": _publish(latest, current_version), "error": ""}
+        if not is_loopback:
+            with _CHECK_LOCK:
+                _STATE.update(
+                    checked_for=current_version, latest=latest,
+                    at=time.time(), etag=resp_etag, repo=target_repo,
+                )
+                if _RATE_LIMIT.get("repo") == target_repo:
+                    _RATE_LIMIT.update(until=0.0, repo="", http_status=0, reset_at=0.0)
+        return _make_check_result(
+            latest=latest, current=current_version,
+            newer=_publish(latest, current_version),
+        )
+    except urllib.error.HTTPError as exc:
+        try:
+            if exc.code == 304 and cached_latest and not is_loopback:
+                with _CHECK_LOCK:
+                    _STATE.update(checked_for=current_version, latest=cached_latest, at=time.time())
+                return _make_check_result(
+                    latest=cached_latest, current=current_version,
+                    newer=_publish(cached_latest, current_version),
+                )
+            info = classify_http_error(exc)
+            err_text = str(exc) + http_error_hint(exc, lang=lang)
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        if info["error_kind"] == "rate_limit" and allow_web_fallback and not is_loopback:
+            web_latest = _check_update_via_web_redirect(target_repo, timeout=8.0)
+            if web_latest:
+                if log is not None:
+                    log("update check: API rate-limited; resolved via web redirect:", web_latest)
+                with _CHECK_LOCK:
+                    _STATE.update(
+                        checked_for=current_version, latest=web_latest,
+                        at=time.time(), etag="", repo=target_repo,
+                    )
+                return _make_check_result(
+                    latest=web_latest, current=current_version,
+                    newer=_publish(web_latest, current_version),
+                )
+        if info["error_kind"] == "rate_limit" and not is_loopback:
+            with _CHECK_LOCK:
+                _RATE_LIMIT.update(
+                    until=info["reset_at"],
+                    repo=target_repo,
+                    http_status=info["http_status"],
+                    reset_at=info["reset_at"],
+                )
+        if log is not None:
+            log("update check failed:",
+                f"kind={info['error_kind']} status={info['http_status']} retry_after={info['retry_after_s']}s")
+        return _make_check_result(
+            current=current_version,
+            error=err_text,
+            error_kind=info["error_kind"],
+            http_status=info["http_status"],
+            retry_after_s=info["retry_after_s"],
+            reset_at=info["reset_at"],
+        )
     except Exception as exc:
-        return {"latest": "", "current": current_version, "newer": False,
-                "error": str(exc) + http_error_hint(exc, lang=lang)}
+        info = classify_http_error(exc)
+        err_text = str(exc) + http_error_hint(exc, lang=lang)
+        if log is not None:
+            log("update check failed:", f"kind={info['error_kind']} err={exc}")
+        return _make_check_result(
+            current=current_version,
+            error=err_text,
+            error_kind=info["error_kind"],
+            http_status=info["http_status"],
+            retry_after_s=info["retry_after_s"],
+            reset_at=info["reset_at"],
+        )
 
-def _download(url, dest, timeout=120.0, progress=None):
+def _download(url, dest, timeout=120.0, progress=None, *, loopback=False):
     """流式下载到 dest。`progress(done, total)` 可选（total 可能为 0）；回调异常绝不影响下载。"""
     req = urllib.request.Request(url, headers={"User-Agent": APP_ID})
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
+    with _urlopen(req, timeout=timeout, loopback=loopback) as resp, open(dest, "wb") as f:
         try:
             total = int(resp.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
@@ -629,7 +1030,8 @@ def _write_apply_script(script_path: Path, text: str) -> None:
 
 def download_and_prepare(latest, target_dir, update_dir, log=lambda *a: None,
                          backup_dir=None, snapshot_dir=None, repo=None, exe_name=None,
-                         progress=None, require_frozen=False, lang=None, preserve_dirs=None):
+                         progress=None, require_frozen=False, lang=None, preserve_dirs=None,
+                         *, base_url=None):
     """下载 zip（sha256 校验）→ 清空并安全解包 → 生成退出时执行的一次性替换脚本。
 
     安全与防呆约束：
@@ -638,25 +1040,41 @@ def download_and_prepare(latest, target_dir, update_dir, log=lambda *a: None,
     - 先建 `update_dir` 再写入 `.temp-kit-staging` 标记；
     - 解压前清空 `<update_dir>/package/` 并逐项校验 Zip Slip 路径越界；
     - 包根按解压内容解析，支持扁平 zip 与单一顶层目录，0 个或多个候选均中止；
-    - `preserve_dirs` 为 `None` 时默认读取 `appconfig.UPDATE_PRESERVE_DIRS`；非空时在下载前即做合法性校验（fail-closed）。
+    - `preserve_dirs` 为 `None` 时默认读取 `appconfig.UPDATE_PRESERVE_DIRS`；非空时在下载前即做合法性校验（fail-closed）；
+    - `base_url`（或 `<APP_ID_UC>_UPDATE_BASE_URL`）仅允许纯数字回环测试源，强制绕过系统代理且不降级 `.sha256` / Zip Slip 校验。
     """
     if require_frozen and not is_frozen_install():
         raise RuntimeError(_msg("not_frozen", lang=lang))
     pdirs = _normalize_preserve_dirs(preserve_dirs)
+    resolved_base = resolve_update_base_url(base_url)
+    is_loopback = resolved_base is not None
+    if is_loopback:
+        log("[WARN] update download using loopback feed:", resolved_base)
     if not _DOWNLOAD_LOCK.acquire(blocking=False):
         raise RuntimeError(_msg("download_busy", lang=lang))
     try:
         update_dir = Path(update_dir)
         os.makedirs(str(update_dir), exist_ok=True)
         temp_kit.mark_staging(update_dir)
-        base = f"https://github.com/{repo or REPO}/releases/download/v{latest}"
+        target_repo = repo or REPO
+        base = (
+            f"{resolved_base}/{target_repo}/releases/download/v{latest}"
+            if is_loopback
+            else f"https://github.com/{target_repo}/releases/download/v{latest}"
+        )
         stem = f"{APP_ID}-{latest}-windows-x64"
         zip_path = update_dir / (stem + ".zip")
         log("downloading", stem)
-        _download(f"{base}/{stem}.zip", str(zip_path), progress=progress)
+        if is_loopback:
+            _download(f"{base}/{stem}.zip", str(zip_path), progress=progress, loopback=True)
+        else:
+            _download(f"{base}/{stem}.zip", str(zip_path), progress=progress)
         sha_path = str(zip_path) + ".sha256"
         try:
-            _download(f"{base}/{stem}.zip.sha256", sha_path)
+            if is_loopback:
+                _download(f"{base}/{stem}.zip.sha256", sha_path, loopback=True)
+            else:
+                _download(f"{base}/{stem}.zip.sha256", sha_path)
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 _msg("sha_download_missing", lang=lang, stem=stem, exc=exc)

@@ -2,6 +2,19 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## Unreleased
+
+- `update_helper` **1.8.0**：
+  - 新增严格 Fail-Closed 本地纯数字回环测试源覆盖口（`resolve_update_base_url` / `<APP_ID_UC>_UPDATE_BASE_URL` / `base_url=`）：仅允许 `http://127.0.0.1:<port>` 与 `http://[::1]:<port>`，拒绝 `localhost`/外网/`file://`/带认证信息或跳出回环的重定向，强制 `ProxyHandler({})` 绕过系统代理，且不降级 `.sha256` 与 Zip Slip 校验；
+  - `check_update` 保持全部旧调用方与四键 100% 向后兼容，新增内存级 `ETag`（304 免扣配额）、真实 GitHub 限频时可选公开 `releases/latest` 网页 302 重定向兜底、精细错误分类（`rate_limit`/`auth`/`forbidden`/`not_found`/`network`/`invalid_response`）、`X-RateLimit-Reset` / `Retry-After` 精确重试时间换算与冷却短路（钳位上限 3600 秒），以及可选脱敏 `log=` 回调；新增 `classify_http_error` 与 `reset_check_cache`。
+- `update_ui` **1.3.0**：
+  - `run_check_flow` 新增进程级单飞防重入锁、去除固定 1 秒双气泡自杀（默认 `delay=0.0` 直查，耗时超 0.8 秒再发「正在检查更新…」）、上收 Windows 专注助手/勿扰探测（`user_notification_quiet`，私有 `shell32`）与分级可见反馈兜底（错误/限频必弹可见提示、成功态勿扰或气泡失败时兜底弹窗）；
+  - 优先经可选 `on_dialog(title, message, kind)` 由调用方封送回唯一 Tk 主线程，未提供时后台线程安全兜底私有 `MessageBoxW`（不触碰 Tk 解释器），支持 `DIY_TOOL_NO_DIALOG=1` 测试静默开关，并将检查结果与失败摘要写入主日志。
+- `build_release` 与 `ota_test`：
+  - 新增纯标准库单源打包与门禁脚本 `build_release/package_release.py`（确定性 `.zip` + `.sha256`、支持 `nested`/`flat` 布局与 `--forbid-glob`、同源 `update_helper` 布局/Zip Slip 校验、私有 `version.dll` Win32 PE `FileVersion` 校验），本地预检与 `build_release/workflows/release.yml` 共用同一份代码；
+  - 新增两档本地免推真包 OTA 预演 `ota_test/run_local_ota_rehearsal.py`（第一档全自动无头真包预演 + 第二档 `--interactive` 人工肉眼交互预演，支持 `--slow-kbps` 限速与 `--serve-version` 预览标签）；
+  - 新增发版前本地同源预检 `build_release/preflight.py` 并加固 `build_release/release.bat`（脏工作区与未追踪文件拦截、上游同步与子模块远端可达核验、本地与远端 Tag 查重、`gh` 远端 CI 绿灯校验与 `--skip-ci-check`/`--skip-preflight`/`--dry-run` 开关）；同步更新 `verify_build_bat.py`、各模块 README 与 `docs/公共规范.md`。
+
 ## 2026-12-29 (v1.0.2：在线更新保留目录白名单 + 版本号递增规范 + 模板 CI/Release 工作流)
 
 - `appconfig` **2.2.0**：新增可选参数 `UPDATE_PRESERVE_DIRS = ()`（默认空元组，对其余工具零影响；覆盖时拒绝裸字符串以防逐字符拆分）。
