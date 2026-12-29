@@ -2,7 +2,7 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
-## Unreleased
+## 2026-12-29 (v1.1.0：本地免推真包 OTA 预演 + 单源打包防烧 Tag 预检 + 检查更新防限频抗勿扰加固)
 
 - `update_helper` **1.8.0**：
   - 新增严格 Fail-Closed 本地纯数字回环测试源覆盖口（`resolve_update_base_url` / `<APP_ID_UC>_UPDATE_BASE_URL` / `base_url=`）：仅允许 `http://127.0.0.1:<port>` 与 `http://[::1]:<port>`，拒绝 `localhost`/外网/`file://`/带认证信息或跳出回环的重定向，强制 `ProxyHandler({})` 绕过系统代理，且不降级 `.sha256` 与 Zip Slip 校验；
