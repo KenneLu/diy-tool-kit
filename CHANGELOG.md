@@ -2,7 +2,7 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
-## Unreleased
+## 2026-12-29 (v1.1.3：工作流真参数机检 + 改版后推送前秒级快检 + 四段贯通发版规范)
 
 - **系统性封堵远端 CI 逃逸漏洞（工作流真参数机检 + 改版后推送前秒级快检 + 四段贯通发版指引）**：
   - `repo_gate.py`（**1.1.0**）：新增第 6 项只读门禁 `workflow-cli-parity`，直接复用 `package_release.py`、`run_local_ota_rehearsal.py`、`preflight.py` 的真实 `build_parser()` 干解析工具仓 `.github/workflows/*.yml` 的多行命令参数（任何不存在或拼错的旗标在本地当场报红），并强制校验 `release.yml` 关键原生命令后的 `$LASTEXITCODE` 退出码守卫；同时支持 `unittest discover` 识别并补齐正反向单元测试。
