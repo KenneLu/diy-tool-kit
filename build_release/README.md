@@ -6,8 +6,17 @@
 
 1. **`build.bat`**：按「编译检查 → 模板一致性检查 → 单元测试 → 本地 OTA 验收 → PyInstaller 打包 → 交付物核对 → 冻结冒烟」顺序执行，每一步失败均返回非 0；
 2. **`package_release.py`（单源打包与门禁）**：纯标准库确定性组装 `.zip` 与 `.sha256`（支持 `--layout nested|flat` 与 `--forbid-glob` 禁带文件检查），同源调用 `update_helper` 布局/Zip Slip 校验并用 `version.dll` 核验 PE `FileVersion`，本地预检与远端 `release.yml` 调同一份脚本，杜绝双轨漂移；
-3. **`preflight.py`（发版前本地同源预检）**：一键校验干净工作区、模板子模块远端可达、`sync_check` + `repo_gate`、英文区域（`en_US.UTF-8`）构建、单源打包门禁、第一档本地真包 OTA 预演，以及可选的远端 `HEAD` CI 绿灯与远端 Tag 查重；
+3. **`preflight.py`（改版本号与发版前的本地同源预检）**：一键校验干净工作区、模板子模块远端可达、`sync_check` + `repo_gate`、英文区域（`en_US.UTF-8`）构建（支持 `--build-arg` 透传 `release` 等构建参数）、单源打包门禁、第一档本地真包 OTA 预演，以及可选的远端 `HEAD` CI 绿灯与远端 Tag 查重（支持 `--pre-bump` 在改版本号前校验 `main` 远端 CI 而不误报旧 Tag 已存在）；
 4. **`release.bat` + `workflows/`**：`release.bat` 默认执行脏工作区/未追踪文件拦截、上游同步校验、本地与远端 Tag 查重、调用 `preflight.py --check-remote-ci` 确认本地预检与远端 CI 全绿后再打推 `v<semver>`（提供 `--dry-run` / `--skip-preflight` / `--skip-ci-check` 显式开关）；`release.yml` 支持手动 `workflow_dispatch` 免 Tag 远端预构建上传产物，仅在推送 `v*` 标签时正式发布 GitHub Release。
+
+## 改版本号前验证闭环（标准发版顺序）
+
+`build.bat` 保持轻量化（不塞入 zip 打包与真包模拟升级）。因修改版本号与打推 Tag 均不可逆，正式发版统一遵循以下顺序：
+
+1. **保持旧版本号、改动挂 `## Unreleased`**：完成代码修复与单测后先不改 `VERSION`；
+2. **本地同源预检**：运行 `python src\template\build_release\preflight.py --tool-dir .`（含英文区域构建、`package_release.py` 单源打包与第一档无头本地模拟升级）；
+3. **远端免 Tag 验证**：先推 `main`（仍为旧版本号、不打 Tag），确认远端 `tests.yml` 与手动触发的 `workflow_dispatch` `release.yml` 均在 `windows-latest` 上跑绿（可用 `preflight.py --skip-build --check-remote-ci --pre-bump` 自动核验）；
+4. **确认全绿后再改版本号与发布**：按《公共规范》§9.1 默认只 `+0.0.1` 修改版本号、将 `CHANGELOG.md` 的 `## Unreleased` 转正为新版本，提交并推 `main`，待 `tests.yml` 全绿后运行 `release.bat` 或打推 `v<VERSION>` 完成正式发布。
 
 ## 版本解析与递增规则
 

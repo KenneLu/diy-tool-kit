@@ -2,6 +2,12 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## Unreleased
+
+- `docs/公共规范.md`（§7.1、§9.1、附录 A）与 `build_release/README.md`：正式固化「**改版本号前验证闭环**」规范——保持 `build.bat` 轻量化，在修改版本号与打推 Tag 之前先保持旧版本号（改动挂 `## Unreleased`）完成本地 `preflight.py`（英文区域构建 + 单源打包 + 第一档自动本地模拟升级）与远端免 Tag CI（`tests.yml` + `workflow_dispatch` `release.yml`），全绿后再按 §9.1 改版本号（默认 `+0.0.1`）与推送打标；明确第一档无头预演由维护者/自动化默认跑测，第二档人工交互预演仅在更新弹窗 UI 本身改动时按需执行。
+- `ota_test/run_local_ota_rehearsal.py`（**1.0.1**）、`build_release/package_release.py`（**1.0.1**）与 `build_release/release.bat`：支持 `VERSION` 定义在 `src/main.py` 的既有工具（`dsh-helper`、`reme-helper`、`opencodex-helper`）自动回退解析，覆盖全家族六款工具。
+- `build_release/preflight.py`（**1.1.0**）：新增 `--pre-bump`（改版本号前校验 `HEAD == @{u}` 与远端 CI 全绿而不误拦截旧版 Tag）、`--build-arg`（透传 `release` 等构建参数）与 `--no-pe-check`，并补齐对应单元测试。
+
 ## 2026-12-29 (v1.1.0：本地免推真包 OTA 预演 + 单源打包防烧 Tag 预检 + 检查更新防限频抗勿扰加固)
 
 - `update_helper` **1.8.0**：

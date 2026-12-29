@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: package_release | TEMPLATE-VER: 1.0.0
+# TEMPLATE-MODULE: package_release | TEMPLATE-VER: 1.0.1
 """package_release｜本地构建与远端 CI 共用的单源打包、布局门禁、PE 版本与 SHA-256 校验脚本。
 
 设计原则：
@@ -308,11 +308,17 @@ def package_release(
 
 
 def _read_app_params_field(tool_dir: Path, field: str) -> str:
-    p = tool_dir / "src" / "app_params.py"
-    if not p.is_file():
-        return ""
-    m = re.search(rf'^{re.escape(field)}\s*=\s*"([^"]+)"', p.read_text(encoding="utf-8", errors="replace"), re.M)
-    return m.group(1) if m else ""
+    candidates = [tool_dir / "src" / "app_params.py"]
+    if field == "VERSION":
+        candidates.append(tool_dir / "src" / "main.py")
+    pat = re.compile(rf'^{re.escape(field)}\s*=\s*"([^"]+)"', re.M)
+    for p in candidates:
+        if not p.is_file():
+            continue
+        m = pat.search(p.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            return m.group(1)
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:

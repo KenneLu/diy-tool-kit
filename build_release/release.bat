@@ -38,13 +38,14 @@ exit /b 2
 set "PY=%PYTHON_EXE%"
 if not defined PY set "PY=python"
 
-rem Version from the same single source as build.bat (src\app_params.py).
+rem Version from the same single source as build.bat (src\app_params.py, fallback src\main.py).
 rem Two-step parse avoids swallowing trailing comments into VERSION.
 set "VERSION="
-for /f "tokens=2 delims==" %%a in ('%SystemRoot%\System32\findstr.exe /b /c:"VERSION = " src\app_params.py') do set "VERSION=%%a"
-if defined VERSION for /f "tokens=1" %%a in ("%VERSION:"=%") do set "VERSION=%%a"
+if exist "src\app_params.py" for /f "tokens=2 delims==" %%a in ('%SystemRoot%\System32\findstr.exe /b /c:"VERSION = " src\app_params.py') do set VERSION=%%a
+if not defined VERSION if exist "src\main.py" for /f "tokens=2 delims==" %%a in ('%SystemRoot%\System32\findstr.exe /b /c:"VERSION = " src\main.py') do set VERSION=%%a
+if defined VERSION for /f "tokens=1" %%a in ("%VERSION:"=%") do set VERSION=%%a
 if not defined VERSION (
-  echo [ERROR] Cannot read VERSION from src\app_params.py.
+  echo [ERROR] Cannot read VERSION from src\app_params.py or src\main.py.
   exit /b 1
 )
 set "TAG=v%VERSION%"

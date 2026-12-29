@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: ota_rehearsal | TEMPLATE-VER: 1.0.0
+# TEMPLATE-MODULE: ota_rehearsal | TEMPLATE-VER: 1.0.1
 r"""run_local_ota_rehearsal｜本地免推送、免烧 Tag 的两档真实候选包 OTA 预演工具。
 
 提供两种模式（共享本地纯数字回环 `127.0.0.1:<port>` Mock GitHub Releases 服务）：
@@ -51,8 +51,27 @@ from temp_kit import temp_kit as _tk_mod  # noqa: E402
 from update_helper import update_helper as _uh  # noqa: E402
 
 
+def _ast_read_top_constants(py_file: Path, names: set[str]) -> dict[str, object]:
+    found: dict[str, object] = {}
+    if not py_file.is_file():
+        return found
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"), filename=str(py_file))
+    except SyntaxError:
+        return found
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in names:
+                try:
+                    found[name] = ast.literal_eval(node.value)
+                except Exception:
+                    continue
+    return found
+
+
 def read_tool_params(tool_dir: Path) -> dict:
-    """用 AST 只读解析工具 `src/app_params.py` 常量，不执行工具业务代码。"""
+    """用 AST 只读解析工具 `src/app_params.py`（`VERSION` 缺省时回退只读解析 `src/main.py`），不执行工具业务代码。"""
     params_file = tool_dir / "src" / "app_params.py"
     out = {
         "APP_ID": "",
@@ -63,18 +82,11 @@ def read_tool_params(tool_dir: Path) -> dict:
         "VERSION": "",
         "UPDATE_PRESERVE_DIRS": (),
     }
-    if not params_file.is_file():
-        return out
-    tree = ast.parse(params_file.read_text(encoding="utf-8", errors="replace"), filename=str(params_file))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            if name in out:
-                try:
-                    val = ast.literal_eval(node.value)
-                except Exception:
-                    continue
-                out[name] = val
+    out.update(_ast_read_top_constants(params_file, set(out)))
+    if not out["VERSION"]:
+        main_vals = _ast_read_top_constants(tool_dir / "src" / "main.py", {"VERSION"})
+        if isinstance(main_vals.get("VERSION"), str):
+            out["VERSION"] = main_vals["VERSION"]
     if not out["EXE_NAME"] and out["APP_ID"]:
         out["EXE_NAME"] = f"{out['APP_ID']}.exe"
     if not out["REPO_NAME"] and out["APP_ID"]:

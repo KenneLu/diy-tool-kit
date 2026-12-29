@@ -208,6 +208,42 @@ class TestPackageReleaseAndRehearsal(unittest.TestCase):
         self.assertEqual(p["VERSION"], "2.3.4")
         self.assertEqual(p["UPDATE_PRESERVE_DIRS"], ("asr-modules", "llm-modules"))
 
+        # 当 VERSION 定义在 src/main.py（如 dsh-helper / reme-helper / opencodex-helper）时须自动回退解析
+        td2 = self.root / "tool_main_ver"
+        (td2 / "src").mkdir(parents=True)
+        (td2 / "src" / "app_params.py").write_text(
+            'APP_ID = "legacy-helper"\nREPO_OWNER = "KenneLu"\nREPO_NAME = "legacy-helper"\n',
+            encoding="utf-8",
+        )
+        (td2 / "src" / "main.py").write_text(
+            'VERSION = "1.8.16"  # SSOT in main.py\n',
+            encoding="utf-8",
+        )
+        p2 = reh.read_tool_params(td2)
+        self.assertEqual(p2["APP_ID"], "legacy-helper")
+        self.assertEqual(p2["VERSION"], "1.8.16")
+        self.assertEqual(pkg._read_app_params_field(td2, "VERSION"), "1.8.16")
+
+    def test_preflight_pre_bump_skips_remote_tag_absent(self):
+        td = self.root / "tool_prebump"
+        (td / "src").mkdir(parents=True)
+        (td / "src" / "app_params.py").write_text('APP_ID = "demo-pb"\nVERSION = "1.0.0"\n', encoding="utf-8")
+        (td / "release" / "demo-pb-1.0.0").mkdir(parents=True)
+        (td / "release" / "demo-pb-1.0.0" / "demo-pb.exe").write_bytes(b"FAKE")
+
+        with mock.patch.object(pf, "check_clean_worktree", return_value=(True, "clean")), \
+             mock.patch.object(pf, "check_submodule_pushed", return_value=(True, "ok")), \
+             mock.patch.object(pf, "_find_template_script", return_value=None), \
+             mock.patch.object(pf, "check_head_pushed", return_value=(True, "synced")), \
+             mock.patch.object(pf, "check_remote_ci_green", return_value=(True, "green")), \
+             mock.patch.object(pf, "check_remote_tag_absent", side_effect=AssertionError("should not check tag in --pre-bump")):
+            rc = pf.main([
+                "--tool-dir", str(td),
+                "--skip-build", "--skip-rehearsal", "--no-pe-check",
+                "--check-remote-ci", "--pre-bump",
+            ])
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

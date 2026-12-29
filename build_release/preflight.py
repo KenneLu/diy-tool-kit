@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: preflight | TEMPLATE-VER: 1.0.0
-"""preflight｜发版前本地同源预检脚本（防本地绿、远端 CI 红、反复烧 Tag）。
+# TEMPLATE-MODULE: preflight | TEMPLATE-VER: 1.1.0
+"""preflight｜发版与改版本号前的本地同源预检脚本（防本地绿、远端 CI 红、反复烧 Tag）。
+
+推荐在「改版本号 +0.0.1 与打推 Tag 之前」先跑通本预检（开发期保持旧版本号、改动挂 `CHANGELOG.md` 的
+`## Unreleased`），确保修改与推送两步不可逆动作前已验完构建、打包与模拟升级。
 
 串行执行以下门禁（任一失败返回非 0，绝不静默放行）：
   1. Git 工作树卫生（含未追踪文件拦截；开发期自测可传 `--allow-dirty`）；
   2. 公共模板子模块 `src/template` 远端可达校验（确保 gitlink 提交已先推至模板远端）；
   3. 模板借条与仓级工程合规检查（`sync_check.py` + `repo_gate.py`）；
-  4. 英文区域构建校验（注入 `LANG=en_US.UTF-8`、`LC_ALL=en_US.UTF-8`、`PYTHONUTF8=1` 跑 `build.bat norun nopause`）；
+  4. 英文区域构建校验（注入 `LANG=en_US.UTF-8`、`LC_ALL=en_US.UTF-8`、`PYTHONUTF8=1` 跑 `build.bat`）；
   5. 单源打包 + OTA 布局 + PE 版本 + SHA-256 门禁（`package_release.py`）；
   6. 第一档全自动无头真包本地 OTA 预演（`run_local_ota_rehearsal.py`）；
-  7. 可选远端发版前门禁（`--check-remote-ci`）：校验 `HEAD == @{u}`、远端无同名 Tag、且当前 `HEAD` 的远端 CI 已全绿。
+  7. 可选远端门禁（`--check-remote-ci`）：校验 `HEAD == @{u}`、远端无同名 Tag（`--pre-bump` 模式跳过
+     旧版本号 Tag 查重）、且当前 `HEAD` 的远端 CI 已全绿。
 """
 from __future__ import annotations
 
@@ -186,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tool-dir", default=".", help="Tool repository root")
     ap.add_argument("--layout", choices=("nested", "flat"), default="nested", help="Release zip layout")
     ap.add_argument("--forbid-glob", action="append", default=[], help="Forbidden deliverable glob pattern")
+    ap.add_argument("--build-arg", action="append", default=[], help="Extra arg(s) passed to build.bat before norun nopause (e.g. release)")
+    ap.add_argument("--no-pe-check", action="store_true", help="Skip Win32 PE FileVersion check in package_release")
     ap.add_argument("--smoke-arg", action="append", default=[], help="Smoke args for Tier-1 laid-down exe")
     ap.add_argument("--smoke-config", default="", help="Optional config path pinned for Tier-1 --smoke")
     ap.add_argument("--smoke-env", action="append", default=[], help="Extra KEY=VAL env override(s) for Tier-1 --smoke")
@@ -195,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-rehearsal", action="store_true", help="Skip Tier-1 local OTA rehearsal")
     ap.add_argument("--skip-submodule-remote", action="store_true", help="Skip remote submodule reachability check")
     ap.add_argument("--check-remote-ci", action="store_true", help="Verify HEAD pushed, remote tag absent, and remote CI green")
+    ap.add_argument("--pre-bump", action="store_true", help="Pre-version-bump mode: with --check-remote-ci, skip remote-tag-absent check for the current (old) VERSION")
     ap.add_argument("--skip-ci-check", action="store_true", help="Explicitly bypass gh remote CI green check (with warning)")
     ap.add_argument("--required-workflow", default="tests", help="Workflow name required green when --check-remote-ci is set")
     args = ap.parse_args(argv)
@@ -208,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     preserve_dirs = tuple(params["UPDATE_PRESERVE_DIRS"] or ())
 
     if not version:
-        print("[FAIL] Cannot read VERSION from src/app_params.py", file=sys.stderr)
+        print("[FAIL] Cannot read VERSION from src/app_params.py or src/main.py", file=sys.stderr)
         return 2
 
     failures: list[str] = []
@@ -258,10 +265,11 @@ def main(argv: list[str] | None = None) -> int:
             env["LANG"] = "en_US.UTF-8"
             env["LC_ALL"] = "en_US.UTF-8"
             env["DIY_TOOL_NO_DIALOG"] = "1"
-            print(f"[RUN ] {build_bat.name} norun nopause (en_US.UTF-8 parity) ...", flush=True)
+            build_args = [*(args.build_arg or ()), "norun", "nopause"]
+            print(f"[RUN ] {build_bat.name} {' '.join(build_args)} (en_US.UTF-8 parity) ...", flush=True)
             proc = subprocess.run(
                 [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe"),
-                 "/c", str(build_bat), "norun", "nopause"],
+                 "/c", str(build_bat), *build_args],
                 cwd=str(tool_dir),
                 env=env,
             )
@@ -280,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             info = _pkg.package_release(
                 src_dir, out_zip, app_id, version,
                 layout=args.layout, exe_name=exe_name, forbid_globs=args.forbid_glob,
+                verify_pe=not args.no_pe_check,
             )
             pkg_ok = True
             step(
@@ -316,8 +325,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_remote_ci:
         ok_p, msg_p = check_head_pushed(tool_dir)
         step("head-pushed", ok_p, msg_p)
-        ok_t, msg_t = check_remote_tag_absent(tool_dir, f"v{version}")
-        step("remote-tag-absent", ok_t, msg_t)
+        if args.pre_bump:
+            print(f"[SKIP] remote-tag-absent (v{version} skipped in --pre-bump mode)", flush=True)
+        else:
+            ok_t, msg_t = check_remote_tag_absent(tool_dir, f"v{version}")
+            step("remote-tag-absent", ok_t, msg_t)
         if args.skip_ci_check:
             print("[WARN] remote CI green check bypassed via --skip-ci-check", flush=True)
         else:
