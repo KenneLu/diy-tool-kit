@@ -1,0 +1,58 @@
+name: release
+
+run-name: ${{ startsWith(github.ref, 'refs/tags/v') && format('release {0}', github.ref_name) || 'verify only (no release)' }}
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow pystray
+
+      - name: Run template unit test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $py = @'
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(r"^## [^\n]*" + re.escape(tag) + r"[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+          body = m.group(1).strip() if m else f"Release {tag}. See CHANGELOG.md for details."
+          pathlib.Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
+          print(body[:400])
+          '@
+          $py | python - "$tag"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create "$tag" --title "diy-tool-kit $tag" --notes-file release_notes.md

@@ -7,7 +7,10 @@
 1. **`build.bat`**：按「编译检查 → 模板一致性检查 → 单元测试 → 本地 OTA 验收 → PyInstaller 打包 → 交付物核对 → 冻结冒烟」顺序执行，每一步失败均返回非 0；
 2. **`release.bat` + `workflows/`**：`release.bat` 校验并推送 `v<semver>` 标签；`release.yml` 在干净检出上构建、生成 zip 与 `.sha256` 并发布 GitHub Release；`tests.yml` 对每次 push 与 PR 自动执行全量测试与本地 OTA 验收。手动触发 `workflow_dispatch` 只上传工件不发布 Release。
 
-## 版本解析规则（两步式）
+## 版本解析与递增规则
+
+- **递增纪律（《公共规范》§9.1）**：常规发版默认只递增修订号（`+0.0.1`）；若评估改动幅度达到 `+0.1.0`（或更大），须先向用户提出并获明确认同，未获明确认同仍按 `+0.0.1` 执行；开发期改动先挂 `CHANGELOG.md` 的 `## Unreleased`。
+- **两步式解析**：
 
 ```bat
 for /f "tokens=2 delims==" %%a in ('%SystemRoot%\System32\findstr.exe /b /c:"VERSION = " src\app_params.py') do set VERSION=%%a
