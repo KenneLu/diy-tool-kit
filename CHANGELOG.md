@@ -2,6 +2,14 @@
 
 Template library own versioning (TEMPLATE-VER), independent of any tool.
 
+## Unreleased
+
+- **系统性封堵远端 CI 逃逸漏洞（工作流真参数机检 + 改版后推送前秒级快检 + 四段贯通发版指引）**：
+  - `repo_gate.py`（**1.1.0**）：新增第 6 项只读门禁 `workflow-cli-parity`，直接复用 `package_release.py`、`run_local_ota_rehearsal.py`、`preflight.py` 的真实 `build_parser()` 干解析工具仓 `.github/workflows/*.yml` 的多行命令参数（任何不存在或拼错的旗标在本地当场报红），并强制校验 `release.yml` 关键原生命令后的 `$LASTEXITCODE` 退出码守卫；同时支持 `unittest discover` 识别并补齐正反向单元测试。
+  - `build_release/preflight.py`（**1.2.0**）：新增 `--post-bump` 改版本号后秒级快检模式（跳过重复 PyInstaller 重打，串行跑干净工作区 + 子模块远端可达 + `sync_check` + `repo_gate` + 全量英文区域本地单测与版本一致脚本），在 `git push` 之前 100% 拦住硬编码旧版本号单测与工作流漂移。
+  - `build_release/package_release.py`（**1.0.2**）与 `ota_test/run_local_ota_rehearsal.py`（**1.0.2**）：抽离单一事实源 `build_parser()` 供 `repo_gate` 直接复用；`run_local_ota_rehearsal.py` 显式兼容 `--no-smoke` 开关。
+  - `docs/公共规范.md`（§7.1、§8、§9.1、附录 A）与 `build_release/README.md`：重构为「开发自测 → 改版前全检 → 改版后快检 → 远端正式发布」四段贯通发版脉络，新增「测试禁止硬编码字面量版本号」强约束。
+
 ## 2026-12-29 (v1.1.2：修复 release.bat 括号解析与 preflight --no-pe-check 透传)
 
 - `build_release/release.bat`：修复 `if (...)` 块内 `echo` 含未转义括号导致 `cmd.exe` 解析崩溃（`EXIT=255`）的阻断缺陷，并在 `build_release/verify_build_bat.py` 补齐隔离 git 仓实跑整份 `release.bat --dry-run --skip-preflight` 端到端回归门禁。

@@ -9,14 +9,18 @@
 3. **`preflight.py`（改版本号与发版前的本地同源预检）**：一键校验干净工作区、模板子模块远端可达、`sync_check` + `repo_gate`、英文区域（`en_US.UTF-8`）构建（支持 `--build-arg` 透传 `release` 等构建参数）、单源打包门禁、第一档本地真包 OTA 预演，以及可选的远端 `HEAD` CI 绿灯与远端 Tag 查重（支持 `--pre-bump` 在改版本号前校验 `main` 远端 CI 而不误报旧 Tag 已存在）；
 4. **`release.bat` + `workflows/`**：`release.bat` 默认执行脏工作区/未追踪文件拦截、上游同步校验、本地与远端 Tag 查重、调用 `preflight.py --check-remote-ci` 确认本地预检与远端 CI 全绿后再打推 `v<semver>`（提供 `--dry-run` / `--skip-preflight` / `--skip-ci-check` 显式开关）；`release.yml` 支持手动 `workflow_dispatch` 免 Tag 远端预构建上传产物，仅在推送 `v*` 标签时正式发布 GitHub Release。
 
-## 改版本号前验证闭环（标准发版顺序）
+## 一次发版的完整防雷脉络（四段贯通，杜绝本地绿、远端 CI 红）
 
-`build.bat` 保持轻量化（不塞入 zip 打包与真包模拟升级）。因修改版本号与打推 Tag 均不可逆，正式发版统一遵循以下顺序：
+`build.bat` 保持轻量化（不塞入 zip 打包与真包模拟升级）。发版检验不是事后补丁，而是围绕「本地全绿即远端一次过、零空烧 Tag」设计的四段贯通流程：
 
-1. **保持旧版本号、改动挂 `## Unreleased`**：完成代码修复与单测后先不改 `VERSION`；
-2. **本地同源预检**：运行 `python src\template\build_release\preflight.py --tool-dir .`（含英文区域构建、`package_release.py` 单源打包与第一档无头本地模拟升级）；
-3. **远端免 Tag 验证**：先推 `main`（仍为旧版本号、不打 Tag），确认远端 `tests.yml` 与手动触发的 `workflow_dispatch` `release.yml` 均在 `windows-latest` 上跑绿（可用 `preflight.py --skip-build --check-remote-ci --pre-bump` 自动核验）；
-4. **确认全绿后再改版本号与发布**：按《公共规范》§9.1 默认只 `+0.0.1` 修改版本号、将 `CHANGELOG.md` 的 `## Unreleased` 转正为新版本，提交并推 `main`，待 `tests.yml` 全绿后运行 `release.bat` 或打推 `v<VERSION>` 完成正式发布。
+| 阶段 | 状态 | 本地动作 | 拦截哪类远端翻车 |
+|---|---|---|---|
+| **1. 开发与自测** | 旧版本号 + `## Unreleased` | 日常跑 `build.bat` / 单元测（单测版本号读单一事实源，禁硬编码） | 功能缺陷、语言依赖、硬编码版本号 |
+| **2. 改版前全检** | 旧版本号 + `## Unreleased`，不打 Tag | `python src\template\build_release\preflight.py --tool-dir .`；随后推 `main` 验远端 `tests.yml` | 脏工作区、子模块未推远端、英文区域失败、zip/PE/禁带文件、OTA 替换与留存目录破坏、`release.yml` 参数拼错或吞退出码 |
+| **3. 改版后快检（必跑）** | 已改 `VERSION`（默认 `+0.0.1`）与 `CHANGELOG.md` / `README`，**推送前** | `python src\template\build_release\preflight.py --tool-dir . --post-bump`（秒级跳过重打包，全跑 `sync_check` + `repo_gate` + 英文区域单测） | 改版本号后才暴露的硬编码旧版本号单测、文档版本失步、临时改坏 `release.yml` CLI 参数 |
+| **4. 远端正式发布** | 推 `main` 绿灯后打推 `v<VERSION>` | 等待当前 `HEAD` 远端 `tests.yml` 全绿 → `release.bat` 或 `git tag` + `git push` → 核验 GitHub Release | 抢跑打标、覆盖既有 Tag、Release 资产缺失 |
+
+> **关键防漂移机制**：`repo_gate.py` 第 6 项 `workflow-cli-parity` 直接调用 `package_release.py` / `run_local_ota_rehearsal.py` / `preflight.py` 的真实 `build_parser()` 干解析 `.github/workflows/*.yml` 中的全部命令行参数，并强制校验 `release.yml` 关键原生命令后的 `$LASTEXITCODE` 守卫——任何手写工作流参数错误都在提交推送前 100% 本地拦截。
 
 ## 版本解析与递增规则
 

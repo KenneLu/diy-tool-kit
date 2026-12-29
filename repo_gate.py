@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: repo_gate | TEMPLATE-VER: 1.0.0
+# TEMPLATE-MODULE: repo_gate | TEMPLATE-VER: 1.1.0
 """repo_gate｜与 sync_check.py 配套的轻量级只读工具仓工程校验脚本。
 
-只读检查与模板仓同级（或由 --roots 指定）的工具仓，不写入任何磁盘文件，覆盖 6 项高价值校验：
+只读检查与模板仓同级（或由 --roots 指定）的工具仓，不写入任何磁盘文件，覆盖 7 项高价值校验：
   1. CI 测试全覆盖：`.github/workflows/tests.yml` 须覆盖全部 `tests/test_*.py`；
   2. 仓库追踪卫生：`.gitignore` 完备，git 追踪文件不含 `.cache/*.log`、`build/`、`dist/`、`release/`、`*.ico`、`*.log`；
   3. 版本文档同步：`CHANGELOG.md` 与源码 `VERSION` 对齐，带版本号的 `README` 标题不过时；
   4. 双语词表校验：`locales/zh.json` 与 `locales/en.json` 键集齐平、无空译文、中英文混排留空格；
   5. `.bat` 字节卫生与安全命令：CRLF、无 TAB、纯 ASCII、禁止硬编码盘符绝对路径、外部系统命令用全路径；
-  6. `tests/_cleanup.py` 跨仓逐字节一致。
+  6. 工作流 CLI 真参数与退出码守卫：`.github/workflows/*.yml` 中调用的模板脚本参数须通过真实 `argparse` 校验，且 `release.yml` 关键原生命令后带 `$LASTEXITCODE` 检查；
+  7. `tests/_cleanup.py` 跨仓逐字节一致。
 
 用法：
   python repo_gate.py                         # 检查与模板仓同级且含 src/template 的工具仓
@@ -17,9 +18,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -76,7 +80,7 @@ def check_ci_tests_coverage(tool: Path) -> tuple[bool, list[str]]:
     if not test_files or not wf.is_file():
         return True, []
     text = wf.read_text(encoding="utf-8", errors="replace")
-    if "test_*.py" in text or "pytest" in text:
+    if "test_*.py" in text or "pytest" in text or "unittest discover" in text:
         return True, []
     missing = [fn for fn in test_files if fn not in text]
     if missing:
@@ -231,8 +235,107 @@ def check_bat_hygiene_and_safety(tool: Path) -> tuple[bool, list[str]]:
     return (not issues), issues
 
 
+def _load_template_parsers() -> dict[str, object]:
+    """懒加载公共模板关键 CLI 脚本的真实 `build_parser()`，确保工作流参数校验与实现单一事实源。"""
+    if str(TEMPLATE_DIR) not in sys.path:
+        sys.path.insert(0, str(TEMPLATE_DIR))
+    from build_release import package_release, preflight  # noqa: E402
+    from ota_test import run_local_ota_rehearsal  # noqa: E402
+
+    return {
+        "package_release.py": package_release.build_parser,
+        "run_local_ota_rehearsal.py": run_local_ota_rehearsal.build_parser,
+        "preflight.py": preflight.build_parser,
+    }
+
+
+def _join_workflow_commands(text: str) -> list[tuple[int, str]]:
+    """合并工作流中 PowerShell 反引号（`）与 Shell 反斜杠（\\）续行命令，返回 `(起始行号, 合并命令行)`。"""
+    raw_lines = text.splitlines()
+    logical: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(raw_lines):
+        start_ln = idx + 1
+        cur = raw_lines[idx]
+        while cur.rstrip().endswith(("`", "\\")) and (idx + 1) < len(raw_lines):
+            cur = cur.rstrip()[:-1].rstrip() + " " + raw_lines[idx + 1].strip()
+            idx += 1
+        logical.append((start_ln, cur))
+        idx += 1
+    return logical
+
+
+def _extract_script_tokens(cmd_line: str, script_name: str) -> list[str] | None:
+    """从合并后的工作流命令行中定位模板脚本调用并替换 `${{ ... }}` / `$var` 占位符，返回 argv 片段。"""
+    stripped = cmd_line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    m = re.search(rf"src[/\\]template[/\\][^\s\"']*{re.escape(script_name)}\b", stripped)
+    if not m:
+        return None
+    tail = stripped[m.end():].strip()
+    tail = re.split(r"\s*(?:&&|\|\||;|\|)\s*", tail, maxsplit=1)[0].strip()
+    tail = re.sub(r"\$\{\{[^}]+\}\}", "placeholder", tail)
+    tail = re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*", "placeholder", tail)
+    try:
+        return shlex.split(tail, posix=True)
+    except ValueError:
+        return tail.split()
+
+
+def check_workflow_cli_parity(tool: Path) -> tuple[bool, list[str]]:
+    """校验 6：工作流中调用的模板脚本参数须通过真实 `argparse` 解析，且关键命令后带 `$LASTEXITCODE` 守卫。"""
+    wf_dir = tool / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return True, []
+    parsers = _load_template_parsers()
+    issues: list[str] = []
+
+    for wf in sorted(wf_dir.glob("*.yml")):
+        rel = wf.relative_to(tool).as_posix()
+        text = wf.read_text(encoding="utf-8", errors="replace")
+        logical = _join_workflow_commands(text)
+
+        for idx, (ln_no, line) in enumerate(logical):
+            for script_name, parser_fn in parsers.items():
+                tokens = _extract_script_tokens(line, script_name)
+                if tokens is None:
+                    continue
+                err_buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(io.StringIO()):
+                        parser_fn().parse_args(tokens)
+                except SystemExit as exc:
+                    if exc.code != 0:
+                        detail = " ".join(err_buf.getvalue().strip().splitlines()[-2:])
+                        issues.append(
+                            f"[FAIL] {tool.name} [workflow-cli-parity]: {rel}:{ln_no} 调用 {script_name} 参数非法: {detail}"
+                        )
+
+            if wf.name == "release.yml":
+                s = line.strip()
+                if s.startswith("#"):
+                    continue
+                needs_guard = (
+                    ("package_release.py" in s)
+                    or ("run_local_ota_rehearsal.py" in s)
+                    or bool(re.match(r"^gh\s+release\s+create\b", s))
+                )
+                if needs_guard:
+                    lookahead = "\n".join(
+                        ln_txt for _, ln_txt in logical[idx + 1 : idx + 6]
+                        if ln_txt.strip() and not ln_txt.strip().startswith("#")
+                    )
+                    if "$LASTEXITCODE" not in lookahead:
+                        cmd_tag = s.split()[0] if s.split() else s[:32]
+                        issues.append(
+                            f"[FAIL] {tool.name} [workflow-cli-parity]: {rel}:{ln_no} 命令 ({cmd_tag}) 后缺少 $LASTEXITCODE 退出码守卫"
+                        )
+    return (not issues), issues
+
+
 def check_cleanup_wrapper_parity(tools: list[Path]) -> tuple[bool, list[str]]:
-    """校验 6：各工具仓 `tests/_cleanup.py` 跨仓逐字节一致。"""
+    """校验 7：各工具仓 `tests/_cleanup.py` 跨仓逐字节一致。"""
     hashes: dict[str, list[str]] = {}
     for tool in tools:
         p = tool / "tests" / "_cleanup.py"
@@ -251,7 +354,7 @@ def check_cleanup_wrapper_parity(tools: list[Path]) -> tuple[bool, list[str]]:
 
 
 def run_repo_gate(tool_paths: list[Path]) -> tuple[bool, list[str]]:
-    """对给定工具仓列表执行全部 6 项只读校验，返回 `(all_ok, output_lines)`。"""
+    """对给定工具仓列表执行全部 7 项只读校验，返回 `(all_ok, output_lines)`。"""
     all_ok = True
     output: list[str] = []
     for tool in tool_paths:
@@ -263,6 +366,7 @@ def run_repo_gate(tool_paths: list[Path]) -> tuple[bool, list[str]]:
             check_version_docs_sync,
             check_locales_consistency,
             check_bat_hygiene_and_safety,
+            check_workflow_cli_parity,
         ):
             ok, msgs = fn(tool)
             tool_ok = tool_ok and ok

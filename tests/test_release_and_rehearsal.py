@@ -247,6 +247,43 @@ class TestPackageReleaseAndRehearsal(unittest.TestCase):
         self.assertEqual(mock_reh.call_count, 1)
         self.assertIs(mock_reh.call_args.kwargs.get("verify_pe"), False)
 
+    def test_preflight_post_bump_catches_hardcoded_old_version_in_tests(self):
+        td = self.root / "tool_postbump"
+        (td / "src").mkdir(parents=True)
+        (td / "tests").mkdir(parents=True)
+        (td / "src" / "app_params.py").write_text('APP_ID = "demo-post"\nVERSION = "1.1.1"\n', encoding="utf-8")
+        # 模拟单测硬编码旧版本 1.1.0，改版后推送前必须当场被 --post-bump 拦截
+        (td / "tests" / "test_ver.py").write_text(
+            "import sys, unittest\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))\n"
+            "from app_params import VERSION\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_v(self): self.assertEqual(VERSION, '1.1.0')\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(pf, "check_clean_worktree", return_value=(True, "clean")), \
+             mock.patch.object(pf, "check_submodule_pushed", return_value=(True, "ok")), \
+             mock.patch.object(pf, "_find_template_script", return_value=None):
+            rc_fail = pf.main(["--tool-dir", str(td), "--post-bump"])
+        self.assertNotEqual(rc_fail, 0, "硬编码旧版本号的单测必须在 --post-bump 阶段本地失败")
+
+        # 改用单一事实源后通过
+        (td / "tests" / "test_ver.py").write_text(
+            "import sys, unittest\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))\n"
+            "from app_params import VERSION\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_v(self): self.assertTrue(VERSION.count('.') == 2)\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(pf, "check_clean_worktree", return_value=(True, "clean")), \
+             mock.patch.object(pf, "check_submodule_pushed", return_value=(True, "ok")), \
+             mock.patch.object(pf, "_find_template_script", return_value=None):
+            rc_ok = pf.main(["--tool-dir", str(td), "--post-bump"])
+        self.assertEqual(rc_ok, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

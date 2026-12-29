@@ -117,6 +117,83 @@ class TestRepoGate(unittest.TestCase):
         self.assertFalse(ok6)
         self.assertIn("不一致", "\n".join(msg6))
 
+    def test_workflow_cli_parity_catches_bad_flags_and_missing_lastexitcode(self):
+        repo = _make_clean_repo(self.root, "wf-tool")
+        rel_wf = repo / ".github" / "workflows" / "release.yml"
+
+        # 合法多行 PowerShell 调用 + $LASTEXITCODE 守卫 -> PASS
+        rel_wf.write_text(
+            "name: release\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Package\n"
+            "        shell: pwsh\n"
+            "        run: |\n"
+            "          python src/template/build_release/package_release.py `\n"
+            "            --tool-dir . `\n"
+            "            --source-dir \"release/$pkg\" `\n"
+            "            --output-zip \"release/$pkg-windows-x64.zip\" `\n"
+            "            --app-id \"$appId\" `\n"
+            "            --version \"${{ steps.version.outputs.version }}\" `\n"
+            "            --layout nested\n"
+            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            "      - name: Rehearsal\n"
+            "        shell: pwsh\n"
+            "        run: |\n"
+            "          python src/template/ota_test/run_local_ota_rehearsal.py `\n"
+            "            --tool-dir . `\n"
+            "            --zip \"release/$pkg-windows-x64.zip\" `\n"
+            "            --version \"$version\" `\n"
+            "            --no-smoke\n"
+            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            "      - name: Publish\n"
+            "        shell: pwsh\n"
+            "        run: |\n"
+            "          gh release create $tag \"release/$pkg.zip\"\n"
+            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n",
+            encoding="utf-8",
+        )
+        ok_good, msgs_good = repo_gate.check_workflow_cli_parity(repo)
+        self.assertTrue(ok_good, "\n".join(msgs_good))
+
+        # 反向 1：向模板脚本传不存在的旗标 -> 当场在本地报红
+        rel_wf.write_text(
+            "name: release\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Rehearsal\n"
+            "        shell: pwsh\n"
+            "        run: |\n"
+            "          python src/template/ota_test/run_local_ota_rehearsal.py `\n"
+            "            --tool-dir . `\n"
+            "            --zip \"release/$pkg.zip\" `\n"
+            "            --totally-unknown-flag\n"
+            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n",
+            encoding="utf-8",
+        )
+        ok_bad_flag, msgs_bad_flag = repo_gate.check_workflow_cli_parity(repo)
+        self.assertFalse(ok_bad_flag)
+        self.assertIn("--totally-unknown-flag", "\n".join(msgs_bad_flag))
+
+        # 反向 2：漏写 $LASTEXITCODE 退出码守卫 -> 当场在本地报红
+        rel_wf.write_text(
+            "name: release\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Package\n"
+            "        shell: pwsh\n"
+            "        run: |\n"
+            "          python src/template/build_release/package_release.py --tool-dir . --layout flat\n"
+            "          Get-ChildItem release | Format-Table Name, Length\n",
+            encoding="utf-8",
+        )
+        ok_no_guard, msgs_no_guard = repo_gate.check_workflow_cli_parity(repo)
+        self.assertFalse(ok_no_guard)
+        self.assertIn("$LASTEXITCODE", "\n".join(msgs_no_guard))
+
 
 if __name__ == "__main__":
     unittest.main()

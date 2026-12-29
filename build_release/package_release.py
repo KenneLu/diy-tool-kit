@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: package_release | TEMPLATE-VER: 1.0.1
+# TEMPLATE-MODULE: package_release | TEMPLATE-VER: 1.0.2
 """package_release｜本地构建与远端 CI 共用的单源打包、布局门禁、PE 版本与 SHA-256 校验脚本。
 
 设计原则：
@@ -321,7 +321,7 @@ def _read_app_params_field(tool_dir: Path, field: str) -> str:
     return ""
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Single-source release zip packager + OTA layout / PE version / SHA-256 gate"
     )
@@ -335,7 +335,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--forbid-glob", action="append", default=[], help="Glob pattern forbidden in packaged deliverable")
     ap.add_argument("--no-pe-check", action="store_true", help="Skip Win32 PE FileVersion check (for non-exe synthetic tests)")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     tool_dir = Path(args.tool_dir).resolve()
     app_id = args.app_id or _read_app_params_field(tool_dir, "APP_ID")

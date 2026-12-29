@@ -1,28 +1,25 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: preflight | TEMPLATE-VER: 1.1.1
-"""preflight｜发版与改版本号前的本地同源预检脚本（防本地绿、远端 CI 红、反复烧 Tag）。
+# TEMPLATE-MODULE: preflight | TEMPLATE-VER: 1.2.0
+"""preflight｜发版与改版本号前后的本地同源预检脚本（防本地绿、远端 CI 红、反复烧 Tag）。
 
-推荐在「改版本号 +0.0.1 与打推 Tag 之前」先跑通本预检（开发期保持旧版本号、改动挂 `CHANGELOG.md` 的
-`## Unreleased`），确保修改与推送两步不可逆动作前已验完构建、打包与模拟升级。
-
-串行执行以下门禁（任一失败返回非 0，绝不静默放行）：
-  1. Git 工作树卫生（含未追踪文件拦截；开发期自测可传 `--allow-dirty`）；
-  2. 公共模板子模块 `src/template` 远端可达校验（确保 gitlink 提交已先推至模板远端）；
-  3. 模板借条与仓级工程合规检查（`sync_check.py` + `repo_gate.py`）；
-  4. 英文区域构建校验（注入 `LANG=en_US.UTF-8`、`LC_ALL=en_US.UTF-8`、`PYTHONUTF8=1` 跑 `build.bat`）；
-  5. 单源打包 + OTA 布局 + PE 版本 + SHA-256 门禁（`package_release.py`）；
-  6. 第一档全自动无头真包本地 OTA 预演（`run_local_ota_rehearsal.py`）；
-  7. 可选远端门禁（`--check-remote-ci`）：校验 `HEAD == @{u}`、远端无同名 Tag（`--pre-bump` 模式跳过
-     旧版本号 Tag 查重）、且当前 `HEAD` 的远端 CI 已全绿。
+围绕「本地全绿即远端一次通过」的终局闭环，提供两档互补模式：
+  * **改版本号前全检（默认）**：保持旧版本号（改动挂 `CHANGELOG.md` 的 `## Unreleased`），串行跑通
+    干净工作区 → 子模块远端可达 → `sync_check` + `repo_gate`（含工作流 CLI 真参数与退出码机检）→
+    英文区域 `build.bat` → `package_release.py` 单源打包 → 第一档无头本地模拟升级；
+  * **改版本号后快检（`--post-bump`）**：修改 `VERSION` 后、推送 `main` 前必跑的秒级本地验证——
+    跳过重复 PyInstaller 重打，串行跑通干净工作区 → 子模块远端可达 → `sync_check` + `repo_gate` →
+    工具全量本地单元测试（与版本一致性脚本），杜绝硬编码旧版本号或工作流参数漂移逃逸到远端 CI。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -185,7 +182,56 @@ def _find_template_script(tool_dir: Path, filename: str) -> Path | None:
     return None
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_tool_unit_tests(tool_dir: Path, app_id: str) -> tuple[bool, str]:
+    """在英文区域 + 隔离数据目录 + 静默弹窗环境下，快速跑通工具版本一致脚本与全部 `tests/test_*.py`。
+
+    供 `--post-bump` 改版本号后推送前秒级校验使用：无需重打 PyInstaller，即可在本地拦住
+    硬编码旧版本号、导入异常或参数卡不同步等远端 `tests.yml` 失败。
+    """
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["LANG"] = "en_US.UTF-8"
+    env["LC_ALL"] = "en_US.UTF-8"
+    env["DIY_TOOL_NO_DIALOG"] = "1"
+    app_uc = re.sub(r"[^A-Za-z0-9]+", "_", app_id).upper().strip("_")
+    with tempfile.TemporaryDirectory(prefix=f"preflight-ut-{app_id}-") as td:
+        if app_uc:
+            env[f"{app_uc}_DATA_DIR"] = td
+            env.pop(f"{app_uc}_CONFIG", None)
+        check_ver = tool_dir / "scripts" / "check_version.py"
+        if check_ver.is_file():
+            r_ver = subprocess.run(
+                [sys.executable, str(check_ver)],
+                cwd=str(tool_dir), env=env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if r_ver.returncode != 0:
+                tail = ((r_ver.stderr or r_ver.stdout or "").strip().splitlines()[-1:] or [""])[0]
+                return False, f"scripts/check_version.py failed (rc={r_ver.returncode}): {tail}"
+        tests_dir = tool_dir / "tests"
+        test_files = sorted(tests_dir.glob("test_*.py")) if tests_dir.is_dir() else []
+        if not test_files:
+            return True, "no tests/test_*.py found"
+        failed: list[str] = []
+        for tf in test_files:
+            src = tf.read_text(encoding="utf-8", errors="replace")
+            if "unittest.TestCase" in src and 'if __name__ == "__main__"' not in src and "if __name__ == '__main__'" not in src:
+                cmd = [sys.executable, "-m", "unittest", str(tf)]
+            else:
+                cmd = [sys.executable, str(tf)]
+            proc = subprocess.run(
+                cmd, cwd=str(tool_dir), env=env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if proc.returncode != 0:
+                tail = ((proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""])[0]
+                failed.append(f"{tf.name}(rc={proc.returncode}: {tail})")
+        if failed:
+            return False, f"{len(failed)}/{len(test_files)} failed: {'; '.join(failed[:4])}"
+        return True, f"{len(test_files)}/{len(test_files)} test file(s) passed (en_US.UTF-8)"
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pre-release local CI-parity preflight gate")
     ap.add_argument("--tool-dir", default=".", help="Tool repository root")
     ap.add_argument("--layout", choices=("nested", "flat"), default="nested", help="Release zip layout")
@@ -199,12 +245,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-dirty", action="store_true", help="Allow dirty worktree (for mid-dev local checks)")
     ap.add_argument("--skip-build", action="store_true", help="Skip build.bat (reuse existing release/<pkg>/)")
     ap.add_argument("--skip-rehearsal", action="store_true", help="Skip Tier-1 local OTA rehearsal")
+    ap.add_argument("--post-bump", action="store_true", help="Fast post-version-bump local gate: skip PyInstaller/packaging/rehearsal and run sync_check + repo_gate + all local unit tests")
     ap.add_argument("--skip-submodule-remote", action="store_true", help="Skip remote submodule reachability check")
     ap.add_argument("--check-remote-ci", action="store_true", help="Verify HEAD pushed, remote tag absent, and remote CI green")
     ap.add_argument("--pre-bump", action="store_true", help="Pre-version-bump mode: with --check-remote-ci, skip remote-tag-absent check for the current (old) VERSION")
     ap.add_argument("--skip-ci-check", action="store_true", help="Explicitly bypass gh remote CI green check (with warning)")
     ap.add_argument("--required-workflow", default="tests", help="Workflow name required green when --check-remote-ci is set")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     tool_dir = Path(args.tool_dir).resolve()
     params = _rehearsal.read_tool_params(tool_dir)
@@ -253,74 +304,78 @@ def main(argv: list[str] | None = None) -> int:
         detail = (proc.stdout or proc.stderr or "").strip().splitlines()[-1:] or [""]
         step(script_name, proc.returncode == 0, detail[0])
 
-    # 4. English-locale build.bat
-    build_ok = True
-    if not args.skip_build:
-        build_bat = tool_dir / "build.bat"
-        if not build_bat.is_file():
-            build_bat = tool_dir / "scripts" / "build.bat"
-        if build_bat.is_file():
-            env = os.environ.copy()
-            env["PYTHONUTF8"] = "1"
-            env["LANG"] = "en_US.UTF-8"
-            env["LC_ALL"] = "en_US.UTF-8"
-            env["DIY_TOOL_NO_DIALOG"] = "1"
-            build_args = [*(args.build_arg or ()), "norun", "nopause"]
-            print(f"[RUN ] {build_bat.name} {' '.join(build_args)} (en_US.UTF-8 parity) ...", flush=True)
-            proc = subprocess.run(
-                [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe"),
-                 "/c", str(build_bat), *build_args],
-                cwd=str(tool_dir),
-                env=env,
-            )
-            build_ok = proc.returncode == 0
-            step("en-US build.bat", build_ok, f"rc={proc.returncode}")
-        else:
-            build_ok = False
-            step("en-US build.bat", False, "build.bat not found")
+    if args.post_bump:
+        ok_ut, msg_ut = run_tool_unit_tests(tool_dir, app_id)
+        step("post-bump-unit-tests", ok_ut, msg_ut)
+    else:
+        # 4. English-locale build.bat
+        build_ok = True
+        if not args.skip_build:
+            build_bat = tool_dir / "build.bat"
+            if not build_bat.is_file():
+                build_bat = tool_dir / "scripts" / "build.bat"
+            if build_bat.is_file():
+                env = os.environ.copy()
+                env["PYTHONUTF8"] = "1"
+                env["LANG"] = "en_US.UTF-8"
+                env["LC_ALL"] = "en_US.UTF-8"
+                env["DIY_TOOL_NO_DIALOG"] = "1"
+                build_args = [*(args.build_arg or ()), "norun", "nopause"]
+                print(f"[RUN ] {build_bat.name} {' '.join(build_args)} (en_US.UTF-8 parity) ...", flush=True)
+                proc = subprocess.run(
+                    [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe"),
+                     "/c", str(build_bat), *build_args],
+                    cwd=str(tool_dir),
+                    env=env,
+                )
+                build_ok = proc.returncode == 0
+                step("en-US build.bat", build_ok, f"rc={proc.returncode}")
+            else:
+                build_ok = False
+                step("en-US build.bat", False, "build.bat not found")
 
-    # 5. Single-source package + layout + PE + sha256
-    src_dir = tool_dir / "release" / f"{app_id}-{version}"
-    out_zip = tool_dir / "release" / f"{app_id}-{version}-windows-x64.zip"
-    pkg_ok = False
-    if build_ok or args.skip_build:
-        try:
-            info = _pkg.package_release(
-                src_dir, out_zip, app_id, version,
-                layout=args.layout, exe_name=exe_name, forbid_globs=args.forbid_glob,
+        # 5. Single-source package + layout + PE + sha256
+        src_dir = tool_dir / "release" / f"{app_id}-{version}"
+        out_zip = tool_dir / "release" / f"{app_id}-{version}-windows-x64.zip"
+        pkg_ok = False
+        if build_ok or args.skip_build:
+            try:
+                info = _pkg.package_release(
+                    src_dir, out_zip, app_id, version,
+                    layout=args.layout, exe_name=exe_name, forbid_globs=args.forbid_glob,
+                    verify_pe=not args.no_pe_check,
+                )
+                pkg_ok = True
+                step(
+                    "package_release",
+                    True,
+                    f"{out_zip.name} ({info['file_count']} files, pe={info['file_version'] or 'n/a'})",
+                )
+            except Exception as exc:
+                step("package_release", False, str(exc))
+
+        # 6. Tier-1 real-zip local OTA rehearsal
+        smoke_env_extra: dict[str, str] = {}
+        for pair in args.smoke_env or ():
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                smoke_env_extra[k.strip()] = v
+        if not args.skip_rehearsal and pkg_ok:
+            smoke_args = None if args.no_smoke else (args.smoke_arg or ["--smoke"])
+            ok, sub_fails = _rehearsal.run_tier1_automated(
+                zip_path=out_zip,
+                app_id=app_id,
+                exe_name=exe_name,
+                repo=repo,
+                version=version,
+                preserve_dirs=preserve_dirs,
+                smoke_args=smoke_args,
+                smoke_config=Path(args.smoke_config) if args.smoke_config else None,
+                smoke_env_extra=smoke_env_extra or None,
                 verify_pe=not args.no_pe_check,
+                tool_dir=tool_dir,
             )
-            pkg_ok = True
-            step(
-                "package_release",
-                True,
-                f"{out_zip.name} ({info['file_count']} files, pe={info['file_version'] or 'n/a'})",
-            )
-        except Exception as exc:
-            step("package_release", False, str(exc))
-
-    # 6. Tier-1 real-zip local OTA rehearsal
-    smoke_env_extra: dict[str, str] = {}
-    for pair in args.smoke_env or ():
-        if "=" in pair:
-            k, v = pair.split("=", 1)
-            smoke_env_extra[k.strip()] = v
-    if not args.skip_rehearsal and pkg_ok:
-        smoke_args = None if args.no_smoke else (args.smoke_arg or ["--smoke"])
-        ok, sub_fails = _rehearsal.run_tier1_automated(
-            zip_path=out_zip,
-            app_id=app_id,
-            exe_name=exe_name,
-            repo=repo,
-            version=version,
-            preserve_dirs=preserve_dirs,
-            smoke_args=smoke_args,
-            smoke_config=Path(args.smoke_config) if args.smoke_config else None,
-            smoke_env_extra=smoke_env_extra or None,
-            verify_pe=not args.no_pe_check,
-            tool_dir=tool_dir,
-        )
-        step("tier1-ota-rehearsal", ok, "ok" if ok else f"failed: {', '.join(sub_fails)}")
+            step("tier1-ota-rehearsal", ok, "ok" if ok else f"failed: {', '.join(sub_fails)}")
 
     # 7. Remote pre-tag gate
     if args.check_remote_ci:

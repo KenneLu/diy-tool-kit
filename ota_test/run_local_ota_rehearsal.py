@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# TEMPLATE-MODULE: ota_rehearsal | TEMPLATE-VER: 1.0.1
+# TEMPLATE-MODULE: ota_rehearsal | TEMPLATE-VER: 1.0.2
 r"""run_local_ota_rehearsal｜本地免推送、免烧 Tag 的两档真实候选包 OTA 预演工具。
 
 提供两种模式（共享本地纯数字回环 `127.0.0.1:<port>` Mock GitHub Releases 服务）：
@@ -599,7 +599,7 @@ def run_tier2_interactive(
         _tk_mod.APP_ID = old_tk_app_id
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Two-tier local loopback OTA rehearsal against a real locally-packaged candidate zip"
     )
@@ -611,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exe-name", default="", help="Override EXE_NAME")
     ap.add_argument("--repo", default="", help="Override owner/repo")
     ap.add_argument("--smoke-arg", action="append", default=[], help="Smoke args for Tier-1 laid-down exe (e.g. --smoke-arg=--smoke)")
+    ap.add_argument("--no-smoke", action="store_true", help="Explicitly skip laid-down exe --smoke in Tier-1 (same as omitting --smoke-arg)")
     ap.add_argument("--smoke-config", default="", help="Optional config path pinned via <APP_UC>_CONFIG for Tier-1 --smoke")
     ap.add_argument("--smoke-env", action="append", default=[], help="Extra KEY=VAL env override(s) for Tier-1 --smoke")
     ap.add_argument("--no-pe-check", action="store_true", help="Skip Win32 PE check in Tier-1")
@@ -618,7 +619,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--old-dir", default="", help="Existing/older install directory cloned for Tier-2 interactive mode")
     ap.add_argument("--slow-kbps", type=int, default=4096, help="Throttle local HTTP download speed in KB/s for interactive mode")
     ap.add_argument("--force-launch", action="store_true", help="Bypass live-instance check in interactive mode")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     tool_dir = Path(args.tool_dir).resolve()
     params = read_tool_params(tool_dir)
@@ -664,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
         repo=repo,
         version=version,
         preserve_dirs=preserve_dirs,
-        smoke_args=args.smoke_arg or None,
+        smoke_args=None if args.no_smoke else (args.smoke_arg or None),
         smoke_config=Path(args.smoke_config) if args.smoke_config else None,
         smoke_env_extra=smoke_env_extra or None,
         verify_pe=not args.no_pe_check,
